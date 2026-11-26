@@ -1,0 +1,5 @@
+# Native Windows uses the same tested CUDA inference dependencies as WSL.
+# PyTorch/torchvision and nvdiffrast are installed by setup_windows.ps1.
+# PyTorch3D is optional for model-based inference (two tensor-only transforms).
+-r requirements-wsl.txt
+pyrealsense2==2.59.1.11053

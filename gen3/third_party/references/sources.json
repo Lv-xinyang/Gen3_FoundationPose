@@ -1,0 +1,30 @@
+[
+  {
+    "file": "moveit_humble_pose_tracking.cpp.txt",
+    "url": "https://raw.githubusercontent.com/moveit/moveit2/humble/moveit_ros/moveit_servo/src/pose_tracking.cpp",
+    "sha256": "a078c4ef8678eeb2b1ee207e1a51487692c4349536cc4251b8e7bf849bbcdf3a",
+    "retrieved_utc": "2026-11-13T08:06:12.9384302Z",
+    "revision": "branch URL; exact downloaded content pinned by sha256"
+  },
+  {
+    "file": "moveit_jazzy_servo_node.cpp.txt",
+    "url": "https://raw.githubusercontent.com/moveit/moveit2/jazzy/moveit_ros/moveit_servo/src/servo_node.cpp",
+    "sha256": "c0ac1966d9ae8d1dd906e3692b7f5e6deeaaa8e9c4b4af304467879190cc21c2",
+    "retrieved_utc": "2026-11-13T08:06:14.7617162Z",
+    "revision": "branch URL; exact downloaded content pinned by sha256"
+  },
+  {
+    "file": "kinova_twist_example.py.txt",
+    "url": "https://raw.githubusercontent.com/Kinovarobotics/Kinova-kortex2_Gen3_G3L/master/api_python/examples/102-Movement_high_level/03-twist_command.py",
+    "sha256": "9eed7ca1adc940a3810142e3c04e6a503834ea89b9c3324299e1a64038f9731c",
+    "retrieved_utc": "2026-11-13T08:06:17.0329573Z",
+    "revision": "branch URL; exact downloaded content pinned by sha256"
+  },
+  {
+    "file": "KINOVA_LICENSE",
+    "url": "https://raw.githubusercontent.com/Kinovarobotics/Kinova-kortex2_Gen3_G3L/master/LICENSE",
+    "sha256": "14dfde92942cd98f44fce71a5c9f481e4e32a9771fed790e979ff0fb6bd14ea5",
+    "retrieved_utc": "2026-11-13T08:06:20.0009382Z",
+    "revision": "branch URL; exact downloaded content pinned by sha256"
+  }
+]

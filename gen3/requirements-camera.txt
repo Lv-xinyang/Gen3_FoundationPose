@@ -1,0 +1,4 @@
+# Match the versions already validated in this workstation's FoundationPose environment.
+# Install in gen3/.venv only; no change to the inference environment.
+numpy==2.2.6
+opencv-python==4.11.0.86

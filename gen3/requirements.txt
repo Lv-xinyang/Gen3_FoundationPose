@@ -1,0 +1,6 @@
+# SDK 2.8.0.post5 matches the installed Gen3 firmware family 2.8.0-5.
+# Official artifact SHA256 was checked against Kinova's Artifactory metadata.
+kortex-api @ https://artifactory.kinovaapps.com/artifactory/generic-local-public/kortex/API/2.8.0/kortex_api-2.8.0.post5-py3-none-any.whl#sha256=5796425d48f0ab70c56ce9ecf06b8ab91f0b951319266e5d4c0b179cdb9e99cf
+protobuf==3.20.0
+Deprecated==1.2.7
+wrapt==1.17.3

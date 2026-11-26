@@ -1,0 +1,44 @@
+.DS_Store
+
+/.upstream-git/
+/.DS_Store
+**/.DS_Store
+**/__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+**/.venv/
+**/.venv-camera/
+**/.venv-windows/
+/upstream/.runtime-windows/
+**/.env
+**/.env.*
+/upstream/debug/
+/upstream/demo_data/
+/upstream/downloads/
+/upstream/weights/
+/upstream/mycpp/build/
+/upstream/bundlesdf/mycuda/build/
+/*_paper.pdf
+/archive/
+/dist/
+/docs/handoff/local_debug_inventory.json
+
+# Local editor settings, generated output and experiment-only material.
+/.vscode/
+/outputs/
+/docs/handoff/EXPERIMENT.md
+/docs/handoff/PROTECTION_AUDIT.md
+/docs/handoff/VALIDATION.json
+/docs/handoff/run_summary.json
+/docs/handoff/DELIVERY.md
+/docs/handoff/figures/
+/gen3/IMPLEMENTATION_STATUS.md
+/gen3/tools/replay_nov19_boundaries.py
+/upstream/docs/windows-validation.md
+# This branch publishes the Gen3 regression suite; upstream tests are omitted.
+/upstream/tests/
+
+# Session scratch scripts and generated hand-off runs.
+/.spark/
+/artifacts/

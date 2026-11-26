@@ -1,0 +1,9 @@
+# Official GStreamer wheels, isolated in gen3/.venv.
+# 1.28.8/1.28.9 currently lack compatible Windows plugins for CPython 3.11.
+-r requirements-camera.txt
+gstreamer-meta==1.28.7
+gstreamer-libs==1.28.7
+gstreamer-plugins==1.28.7
+gstreamer-plugins-libs==1.28.7
+gstreamer-python==1.28.7
+gstreamer-ext-runtime==1.28.8

@@ -1,0 +1,9 @@
+{
+  "validated_for_motion": false,
+  "convention": "T_A_B maps B into A; metres; column vectors",
+  "T_E_C": [[-1, 0, 0, 0], [0, -1, 0, 0.05639], [0, 0, 1, -0.00305], [0, 0, 0, 1]],
+  "source_url": "https://raw.githubusercontent.com/Kinovarobotics/ros_kortex/noetic-devel/kortex_description/arms/gen3/7dof/urdf/GEN3-7DOF-VISION_ARM_URDF_V12.urdf",
+  "source_sha256": "262a15a7c86fc484b99087be8d787d00d442241421fcc274c8da26117d03a9bf",
+  "source_joint": "color_module; parent end_effector_link",
+  "limitations": "Nominal model dimensions, not measured hand-eye calibration. RGB optical frame correspondence still needs independent validation."
+}

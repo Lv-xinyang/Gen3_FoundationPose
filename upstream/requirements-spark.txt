@@ -1,0 +1,22 @@
+# DGX Spark, Ubuntu 24.04 / Python 3.12. Install PyTorch via setup_spark.sh.
+numpy==2.2.6
+numba==0.61.2
+scipy==1.15.3
+scikit-learn==1.7.2
+h5py==3.14.0
+joblib
+PyYAML>=6,<7
+ruamel.yaml>=0.18,<0.19
+opencv-python==4.11.0.86
+imageio
+open3d==0.20.0
+trimesh==4.7.4
+transformations
+matplotlib
+pandas<3
+Pillow
+kornia==0.8.1
+omegaconf==2.3.0
+psutil
+tqdm
+warp-lang @ https://github.com/NVIDIA/warp/releases/download/v1.10.1/warp_lang-1.10.1%2Bcu13-py3-none-manylinux_2_34_aarch64.whl

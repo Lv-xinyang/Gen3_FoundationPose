@@ -1,0 +1,5 @@
+# Shell launchers must keep Unix line endings even when checked out on Windows.
+*.sh text eol=lf
+*.ps1 text eol=crlf
+# These upstream snapshots retain their whitespace and are verified byte-for-byte.
+gen3/third_party/references/* text eol=lf -whitespace
