@@ -85,12 +85,32 @@ def observe_demo_stationary(io, log, *, clock=time.monotonic, sleep=time.sleep):
 
 class FollowSession:
     """Orchestration shared by the real loop and deterministic simulated tests."""
-    def __init__(self, io, state, execute, log, status, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, io, state, execute, log, status, *, clock=time.monotonic, sleep=time.sleep,
+                 log_interval_s=0.):
         self.io, self.state, self.execute = io, state, execute
         self.log, self.status, self.clock, self.sleep = log, status, clock, sleep
         self.stop_needed = False
         self.auto_resume_boundary = False
+        # 0 logs every tick (tests and the simulator rely on that). A real run
+        # passes an interval: one telemetry row serialises 5-10 kB of feedback
+        # JSON plus a flush, which otherwise runs inside the decision-to-send
+        # deadline on the control thread.
+        self.log_interval_s = log_interval_s
+        self._last_tick_log = None
+        self._last_tick_signature = None
         status.update(command_attempts=0, commands_returned=0, stops=[])
+
+    def log_tick(self, row):
+        """Sample per-tick telemetry; state or reason changes are always written."""
+        signature = (row.get('state'), row.get('reason'))
+        due = (self.log_interval_s <= 0 or self._last_tick_log is None
+               or self.clock() - self._last_tick_log >= self.log_interval_s)
+        if not due and signature == self._last_tick_signature:
+            return False
+        self._last_tick_log = self.clock()
+        self._last_tick_signature = signature
+        self.log(row)
+        return True
 
     def initialize_stop(self):
         if not self.execute:
@@ -255,7 +275,7 @@ class FollowSession:
                 run_state = 'BOUNDARY_BRAKING' if self.execute else 'DRY_RUN_BRAKING'
             row.update(state=run_state,
                        linear_m_s=decision.linear_m_s.tolist(), angular_deg_s=np.rad2deg(decision.angular_rad_s).tolist())
-            self.log(row)
+            self.log_tick(row)
             now = self.clock()
             # Logging/feedback may have delayed the send. Never refresh the image
             # timestamp or send a previously computed command after a long wait.
@@ -270,9 +290,9 @@ class FollowSession:
                 self.io.send_decision(decision)
                 self.status['commands_returned'] += 1
         else:
-            self.log(dict(row, state='READY_TO_TEACH' if self.state.offset is None else 'PAUSED',
-                          reason=self.state.reason, good_frames=self.state.good_frames,
-                          auto_resume_boundary=self.auto_resume_boundary))
+            self.log_tick(dict(row, state='READY_TO_TEACH' if self.state.offset is None else 'PAUSED',
+                               reason=self.state.reason, good_frames=self.state.good_frames,
+                               auto_resume_boundary=self.auto_resume_boundary))
         return True
 
     def key_result(self, key, accepted, reason):
@@ -317,7 +337,8 @@ def run(args, limits):
                 mount = inverse(sdk_pose(tool, prefix='')) @ rigid(mount_config['T_E_C'])
                 state = FollowState(mount, start_ns, limits)
                 status['joint_governor_configuration'] = state.joint_governor.configuration()
-                session = FollowSession(io, state, args.execute, log, status)
+                session = FollowSession(io, state, args.execute, log, status,
+                                        log_interval_s=args.log_interval_s)
                 try:
                     session.initialize_stop()
                     print('Startup checks complete. ' + ('REAL MOTION ENABLED BY G.' if args.execute else 'READ ONLY: no Stop or velocity RPCs.'), flush=True)
@@ -360,6 +381,7 @@ def run(args, limits):
                     discovery_at = print_at = 0.
                     previous = None
                     start_keyboard()
+                    period = 1. / args.tick_hz
                     while True:
                         tick = time.monotonic()
                         key = getwch().lower() if kbhit() else None
@@ -429,7 +451,7 @@ def run(args, limits):
                                   f'Z {telemetry.get("depth_source", "unavailable")} {telemetry.get("center_depth_m", 0)*100:.1f} cm | {boundary} | '
                                   f'commands {status["commands_returned"]}', flush=True)
                             previous, print_at = view, tick
-                        time.sleep(max(0, .05 - (time.monotonic() - tick)))
+                        time.sleep(max(0, period - (time.monotonic() - tick)))
                 except BaseException as exc:
                     status['control_exit_reason'] = safe_error(exc)
                     raise
@@ -479,7 +501,15 @@ def main():
                         help='Optional pause timer per G enable, in seconds; default 0 runs until pause, exit or a stop condition')
     parser.add_argument('--image-age-ms', type=float, default=400.,
                         help='Maximum original image receipt age, 100..500 ms; default 400 for the measured low-speed demo')
+    parser.add_argument('--tick-hz', type=float, default=20.,
+                        help='Control loop target rate, 10..50 Hz; default 20 (the documented 50 ms period)')
+    parser.add_argument('--log-interval-s', type=float, default=2.,
+                        help='Minimum seconds between per-tick telemetry rows; 0 logs every tick')
     args = parser.parse_args()
+    if not 10 <= args.tick_hz <= 50:
+        parser.error('tick-hz must be within 10..50')
+    if args.log_interval_s < 0:
+        parser.error('log-interval-s must be nonnegative')
     if args.speed_mm_s is None:
         args.speed_mm_s = 100.
     try:
