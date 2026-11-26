@@ -135,6 +135,9 @@ def pose(arguments):
     """Start the RGB-D server (control env) and the pose process (pose env)."""
     control = require(CONTROL_PY, 'python3 run_linux.py setup-control')
     pose_python = require(POSE_PY, 'bash upstream/setup_spark.sh')
+    if not any((ROOT / 'upstream' / 'debug').glob('gen3-state-*/report.json')):
+        return fail('No read-state report found. Depth needs the camera calibration and '
+                    'depth unit from it, so run this first: python3 run_linux.py read-state')
     stamp = int(time.time() * 1000)
     run_dir = ROOT / 'upstream' / 'debug' / f'gen3-pose-{stamp}'
     input_dir = run_dir / 'input'
