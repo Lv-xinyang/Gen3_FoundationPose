@@ -62,7 +62,8 @@ bash upstream/setup_spark.sh
 
 ```bash
 # 环境已在 ~/FoundationPose/.venv（见第 5 节），无需 activate
-~/FoundationPose/.venv/bin/python upstream/run_portable.py --device cuda --source demo --max-frames 3
+cd ~/FoundationPose
+.venv/bin/python upstream/run_portable.py --device cuda --source demo --max-frames 3
 ```
 
 成功时应看到首帧 `register`、两帧 `track` 和 `Saved 3 frames to ...`。输出目录的 `track_vis/` 有叠加了模型框的图片，`ob_in_cam/` 有位姿，`timings.csv` 有每帧耗时。可以在 Windows 用 VS Code Remote - SSH 打开该目录查看图片。
@@ -92,6 +93,8 @@ bash upstream/setup_spark.sh
 当前环境**不是**用 `upstream/setup_spark.sh` 建的：该脚本会另建 `~/.local/share/foundationpose/.venv-spark` 并下载 torch 2.10。上述环境基于机器上已有的 torch 2.13 扩展，只补装缺包并重编 nvdiffrast，因此磁盘上不存在 `.venv-spark`。
 
 ### 已验证（离线，无需机械臂）
+
+以下命令均在 `cd ~/FoundationPose` 后执行（`run_linux.py` 用相对路径定位两套环境）。
 
 | 命令 | 结果 |
 |---|---|
