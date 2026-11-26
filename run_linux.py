@@ -160,6 +160,17 @@ def check_offline():
     return max(code for _, code in results)
 
 
+def display_works(python):
+    """True when cv2 can actually open a window with the current display."""
+    probe = [str(python), '-c', 'import cv2; cv2.namedWindow("probe"); cv2.destroyAllWindows()']
+    try:
+        result = subprocess.run(probe, cwd=str(ROOT), env=pose_environment(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
 def pose(arguments):
     """Start the RGB-D server (control env) and the pose process (pose env)."""
     control = require(CONTROL_PY, 'python3 run_linux.py setup-control')
@@ -167,6 +178,17 @@ def pose(arguments):
     if not any((ROOT / 'upstream' / 'debug').glob('gen3-state-*/report.json')):
         return fail('No read-state report found. Depth needs the camera calibration and '
                     'depth unit from it, so run this first: python3 run_linux.py read-state')
+    # Object selection always opens a cv2 window, and OpenCV's Qt backend aborts
+    # the whole process when the display is unusable, so check first.
+    if not os.environ.get('DISPLAY'):
+        return fail('No DISPLAY: the object-selection window cannot open. On the Spark desktop run\n'
+                    '  export DISPLAY=:0\n'
+                    '  export XAUTHORITY=$HOME/.Xauthority\n'
+                    'then start this again (an SSH session without X forwarding has no display).')
+    if not display_works(pose_python):
+        return fail('DISPLAY is set but cv2 cannot open a window, so object selection would abort '
+                    'the pose process. Check XAUTHORITY, or drop a broken X11 forward and use the '
+                    "Spark's own display (:0).")
     stamp = int(time.time() * 1000)
     run_dir = ROOT / 'upstream' / 'debug' / f'gen3-pose-{stamp}'
     input_dir = run_dir / 'input'

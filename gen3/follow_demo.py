@@ -419,6 +419,14 @@ def run(args, limits):
                                 pose_reader = LatestSnapshot(pose_run / 'pose/latest_pose.json')
                                 print(f'Pose input: {pose_run.name}', flush=True)
                         packet = pose_reader.read if pose_reader else None
+                        if isinstance(packet, dict) and packet.get('status') == 'closed':
+                            # Terminal B closes its snapshot on exit; waiting for
+                            # live tracking would hang until the operator notices.
+                            session.stop('POSE_SESSION_ENDED')
+                            status['outcome'] = 'pose_session_ended'
+                            print('Terminal B closed its pose session. Restart it, reselect the part, '
+                                  'then press G to resume. Staying in PAUSED would wait forever.', flush=True)
+                            break
                         keep_going = session.tick(packet, key)
                         if pose_reader:
                             status['pose_channel'] = dict(read_failures=pose_reader.read_failures,
