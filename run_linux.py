@@ -15,6 +15,7 @@ No mode sends robot motion without --execute, exactly as on Windows.
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -83,6 +84,34 @@ def run(python, script, arguments, environment=None):
     return subprocess.call(command, cwd=str(ROOT), env=environment or os.environ.copy())
 
 
+def run_teeing(python, script, arguments, environment, log_path):
+    """Run a child, echo its output and keep a copy for later diagnosis."""
+    command = [str(python), '-u', str(script)] + [str(a) for a in arguments]
+    print('+ ' + ' '.join(command), flush=True)
+    print(f'Inference log: {log_path}', flush=True)
+    with log_path.open('w', encoding='utf-8') as log:
+        process = subprocess.Popen(command, cwd=str(ROOT), env=environment,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, bufsize=1)
+        try:
+            for line in process.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log.write(line)
+                log.flush()
+            return process.wait()
+        except KeyboardInterrupt:
+            process.send_signal(signal.SIGINT)
+            try:
+                return process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                return 130
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def pip_install(arguments):
     command = [str(CONTROL_PY), '-m', 'pip', 'install', '--no-input',
                '-i', MIRROR, '--trusted-host', MIRROR.split('//')[-1].split('/')[0]] + arguments
@@ -147,10 +176,13 @@ def pose(arguments):
     run_dir.mkdir(parents=True, exist_ok=False)
     print(f'Pose run: {run_dir}', flush=True)
 
+    # Keep the camera server's output: a silent exit would otherwise leave no clue.
+    input_log = (run_dir / 'input.log').open('w', encoding='utf-8')
+    print(f'Camera log: {input_log.name}', flush=True)
     server = subprocess.Popen(
         [str(control), '-u', str(GEN3 / 'rgbd.py'), '--serve', '--port', '0',
          '--no-preview', '--seconds', '0', '--output', str(input_dir)],
-        cwd=str(ROOT), env=os.environ.copy())
+        cwd=str(ROOT), env=os.environ.copy(), stdout=input_log, stderr=subprocess.STDOUT)
     ready_path = input_dir / 'ready.json'
     deadline = time.monotonic() + 60
     ready = None
@@ -181,8 +213,10 @@ def pose(arguments):
         else:
             print('DISPLAY is unset: running headless (no preview window). '
                   'Set DISPLAY or use X forwarding to select the object interactively.', flush=True)
-        return run(pose_python, ROOT / 'upstream' / 'run_portable.py', inference + list(arguments),
-                   pose_environment())
+        print('Keep this window and terminal open: closing the pose window ends the publisher '
+              'and the follow demo then waits for live tracking.', flush=True)
+        return run_teeing(pose_python, ROOT / 'upstream' / 'run_portable.py',
+                          inference + list(arguments), pose_environment(), run_dir / 'pose.log')
     finally:
         if server.poll() is None:
             if ready and url:
@@ -196,6 +230,7 @@ def pose(arguments):
                 server.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 server.kill()
+        input_log.close()
 
 
 def main(argv):
