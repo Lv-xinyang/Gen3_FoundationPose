@@ -66,6 +66,11 @@ class TrialRobot:
         self.read_options.timeout_ms = 2000
         self.motion_options = RouterClientSendOptions()
         self.motion_options.timeout_ms = 200
+        # Feedback is polled every tick; 200 ms was tight enough that a single
+        # scheduler hiccup ended the whole run with TimeoutError. Motion commands
+        # keep the short timeout so a late Stop is still reported quickly.
+        self.feedback_options = RouterClientSendOptions()
+        self.feedback_options.timeout_ms = 800
 
     def configuration(self):
         opts = self.read_options
@@ -85,7 +90,7 @@ class TrialRobot:
 
     def feedback(self):
         start = time.monotonic()
-        raw = self.cyclic.RefreshFeedback(options=self.motion_options)
+        raw = self.cyclic.RefreshFeedback(options=self.feedback_options)
         return dict(request_s=start, receive_s=time.monotonic(), feedback=as_dict(raw))
 
     def solve_ik(self, target, positions):
