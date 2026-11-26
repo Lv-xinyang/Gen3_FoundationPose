@@ -211,7 +211,8 @@ class FollowSession:
             self.stop(str(exc), auto_resume=isinstance(exc, BoundaryObservationError) and key not in ('r', 't'))
             if key in ('t', 'g'):
                 self.key_result(key, False, str(exc))
-            self.log(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=self.auto_resume_boundary))
+            self.log_tick(dict(row, state='PAUSED', reason=str(exc),
+                               auto_resume_boundary=self.auto_resume_boundary))
             return True
         row.update(frame=observation['frame'], T_B_P=observation['part'].tolist(),
                    visible_box_fraction=observation['visible_box_fraction'],
@@ -270,7 +271,7 @@ class FollowSession:
                 self.state.enable(self.clock())
             except ObservationError as exc:
                 self.stop(str(exc))
-                self.log(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=False))
+                self.log_tick(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=False))
                 return True
             self.stop_needed = self.execute
             self.log(dict(row, state='AUTO_RESUMED', T_P_G_des=self.state.offset.tolist()))
@@ -282,7 +283,8 @@ class FollowSession:
                 decision = self.state.step(decision_at)
             except ObservationError as exc:
                 self.stop(str(exc), auto_resume=isinstance(exc, BoundaryObservationError) and key not in ('r', 't'))
-                self.log(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=self.auto_resume_boundary))
+                self.log_tick(dict(row, state='PAUSED', reason=str(exc),
+                                   auto_resume_boundary=self.auto_resume_boundary))
                 return True
             run_state = 'FOLLOWING' if self.execute else 'DRY_RUN'
             if observation['boundary_pending']:
