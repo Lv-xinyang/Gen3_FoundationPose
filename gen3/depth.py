@@ -176,7 +176,9 @@ class DepthReader(threading.Thread):
                         raise RuntimeError('Depth stream ended.')
                     sample = self.sink.emit('try-pull-sample', 100_000_000)
                     if sample is None:
-                        if time.monotonic() - last_frame > (12 if first_ns is None else 5):
+                        # Reconnect quickly: the pairing layer waits 15 s, and a
+                        # restart needs ~2 s delay plus warmup after this.
+                        if time.monotonic() - last_frame > (12 if first_ns is None else 2.5):
                             raise TimeoutError('No depth frames. Check connectivity and close other depth viewers.')
                         continue
                     now = time.monotonic_ns()

@@ -91,7 +91,9 @@ class Adapter:
             self.cap.release()
 
     def next(self, stop):
-        deadline = time.monotonic() + (18 if self.count == 0 else 5)
+        # The first pair waits for warmup; afterwards allow the depth reader's
+        # own reconnect (2.5 s stall + 2 s delay + warmup) to finish.
+        deadline = time.monotonic() + (18 if self.count == 0 else 15)
         while not stop.is_set():
             for worker in (self.color, self.depth):
                 if worker.error:
