@@ -98,7 +98,20 @@ class FollowSession:
         self.log_interval_s = log_interval_s
         self._last_tick_log = None
         self._last_tick_signature = None
+        # Sampling removes the per-tick rows, so keep the loop cadence in memory
+        # (no I/O on the control thread) and publish it once in report.json.
+        self._last_tick_at = None
+        status['tick_stats'] = dict(count=0, sum_gap_ms=0., max_gap_ms=0.)
         status.update(command_attempts=0, commands_returned=0, stops=[])
+
+    def _record_tick_gap(self, now):
+        stats = self.status['tick_stats']
+        if self._last_tick_at is not None:
+            gap_ms = (now - self._last_tick_at) * 1000
+            stats['count'] += 1
+            stats['sum_gap_ms'] += gap_ms
+            stats['max_gap_ms'] = max(stats['max_gap_ms'], gap_ms)
+        self._last_tick_at = now
 
     def log_tick(self, row):
         """Sample per-tick telemetry; state or reason changes are always written."""
@@ -152,6 +165,7 @@ class FollowSession:
         self.status['last_state']['auto_resume_boundary'] = may_resume
 
     def tick(self, packet, key=None):
+        self._record_tick_gap(self.clock())
         if key in ('t', 'r'):
             self.auto_resume_boundary = False
         if key in ('p', ' ', 'q', '\x1b'):
