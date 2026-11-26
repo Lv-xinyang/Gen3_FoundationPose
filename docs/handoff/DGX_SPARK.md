@@ -92,6 +92,23 @@ cd ~/FoundationPose
 
 当前环境**不是**用 `upstream/setup_spark.sh` 建的：该脚本会另建 `~/.local/share/foundationpose/.venv-spark` 并下载 torch 2.10。上述环境基于机器上已有的 torch 2.13 扩展，只补装缺包并重编 nvdiffrast，因此磁盘上不存在 `.venv-spark`。
 
+### 每次开机：先启用机械臂网络
+
+机械臂网络是**运行时配置**（`ip addr` / `ip route`），写在 NetworkManager 之外，因此 **DGX Spark 每次重启后都会丢失**，机械臂随之不可达。下班关闭机械臂电源后，第二天开机按同样方式重新启用：
+
+```bash
+~/kinova-network/kinova_network.sh     # 添加 192.168.1.11/24 与 192.168.1.10/32 主机路由
+```
+
+脚本自带 `sudo` 提权，可重复执行；`~/kinova-network/normal_network.sh` 只撤销这两项，不改动 DHCP 地址、默认网关和 Wi-Fi。
+
+当前约定是**每次开机手动执行一次**，不做开机自启：机械臂每天断电，手动执行便于在网络异常时定位问题。启用后可以这样确认：
+
+```bash
+ip route get 192.168.1.10      # 应显示 dev enP7s7 src 192.168.1.11
+ping -c 3 -I 192.168.1.11 192.168.1.10
+```
+
 ### 已验证（离线，无需机械臂）
 
 以下命令均在 `cd ~/FoundationPose` 后执行（`run_linux.py` 用相对路径定位两套环境）。
