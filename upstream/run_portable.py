@@ -137,29 +137,9 @@ def demo_frames(scene):
         yield file.stem, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), raw.astype(np.float32) / 1000., k, mask
 
 
-def window_gone(title, tracker, persist_s=5.0):
-    """True only when the window is really gone.
-
-    A destroyed window raises cv2.error and we exit at once. A window that merely
-    reports invisible (minimised, other workspace, compositor stall, or a wobbling
-    X11 forward) is tolerated for persist_s so a transient unmap does not end the
-    pose session while the operator changed nothing.
-    """
-    try:
-        visible = cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) >= 1
-    except cv2.error:
-        return True
-    if visible:
-        tracker.pop('since', None)
-        return False
-    since = tracker.setdefault('since', time.monotonic())
-    return time.monotonic() - since >= persist_s
-
-
 def preview_live_frame(frames):
     """Show fresh RGB and depth before freezing the exact initialization pair."""
     title = 'FoundationPose preview: SPACE freeze; Q quit'
-    window_state = {}
     cv2.namedWindow(title)
     try:
         for frame in frames:
@@ -174,7 +154,7 @@ def preview_live_frame(frames):
             key = cv2.waitKey(1) & 255
             if key in (13, 32):
                 return frame
-            if key in (27, ord('q')) or window_gone(title, window_state):
+            if key in (27, ord('q')) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 raise KeyboardInterrupt
         raise RuntimeError('RGB-D input ended before a frame was selected.')
     finally:
@@ -185,7 +165,6 @@ def select_mask(rgb, depth=None):
     """Freeze first frame and trace object outline; no segmentation model required."""
     points = []
     title = 'Object mask: click outline; Enter accept; R reset; Q cancel'
-    window_state = {}
     cv2.namedWindow(title)
 
     def click(event, x, y, flags, data):
@@ -214,7 +193,7 @@ def select_mask(rgb, depth=None):
                 return mask.astype(bool)
             if key == ord('r'):
                 points.clear()
-            if key in (27, ord('q')) or window_gone(title, window_state):
+            if key in (27, ord('q')) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 raise KeyboardInterrupt
     finally:
         cv2.destroyWindow(title)
