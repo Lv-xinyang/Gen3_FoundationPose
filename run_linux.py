@@ -139,7 +139,9 @@ def pose(arguments):
     run_dir = ROOT / 'upstream' / 'debug' / f'gen3-pose-{stamp}'
     input_dir = run_dir / 'input'
     pose_dir = run_dir / 'pose'
-    input_dir.mkdir(parents=True)
+    # rgbd.py creates its own output directory and requires it not to exist yet,
+    # so create only the run folder and let the child make input/.
+    run_dir.mkdir(parents=True, exist_ok=False)
     print(f'Pose run: {run_dir}', flush=True)
 
     server = subprocess.Popen(
