@@ -355,7 +355,9 @@ def main():
         (out / 'run.json').write_text(json.dumps(metadata, indent=2))
     if args.source == 'stream':
         from rgbd_stream import stream_frames
-        frames = stream_frames(args.stream_url)
+        # Ride out a short camera-side pairing gap instead of ending the run:
+        # ~10 s of retries at 0.5 s spacing.
+        frames = stream_frames(args.stream_url, attempts=20, retry_delay=.5)
     else:
         frames = demo_frames(args.scene) if args.source == 'demo' else realsense_frames(args)
     if args.source != 'demo' or args.pipeline:

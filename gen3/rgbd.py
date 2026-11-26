@@ -234,11 +234,22 @@ def run(args):
         def log_message(self, *args):
             pass
 
+    gaps = []
     def acquire():
         try:
             with (out / 'pairs.jsonl').open('w', encoding='utf-8') as log:
                 while not stop.is_set():
-                    packet = adapter.next(stop)
+                    try:
+                        packet = adapter.next(stop)
+                    except TimeoutError as exc:
+                        # A single pairing gap must not end the whole service: the
+                        # HTTP handler already answers 503 per request, and the
+                        # consumers retry. Only a dead reader stays fatal.
+                        gaps.append(time.monotonic())
+                        print(f'RGB-D pairing gap ({exc}); service keeps running.', flush=True)
+                        if len(gaps) > 60:
+                            raise
+                        continue
                     if packet is None:
                         break
                     entry = packet['metadata']
