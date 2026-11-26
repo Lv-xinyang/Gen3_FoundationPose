@@ -333,7 +333,7 @@ def main():
         offline_check()
         return 0
     if not sys.stdin.isatty():
-        parser.error('Run this in a local PowerShell terminal to enter the password privately.')
+        parser.error('Run this in a local interactive terminal to enter the password privately.')
     return run_session(args)
 
 

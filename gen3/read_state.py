@@ -346,7 +346,7 @@ def main():
         offline_check()
         return 0
     if not sys.stdin.isatty():
-        parser.error('Open an interactive PowerShell terminal to enter your robot credentials locally.')
+        parser.error('Open an interactive terminal to enter your robot credentials locally.')
     username = args.username or input('Kinova username (same as web login): ').strip()
     if not username:
         parser.error('Username cannot be empty.')
@@ -355,7 +355,7 @@ def main():
         try:
             password = getpass.getpass('Kinova password (hidden; not saved): ')
         except getpass.GetPassWarning:
-            parser.error('This terminal cannot hide password input. Use a local PowerShell terminal.')
+            parser.error('This terminal cannot hide password input. Use a local interactive terminal.')
     if not password:
         parser.error('Password cannot be empty.')
     try:
