@@ -9,6 +9,7 @@
 *.nbi
 **/.venv/
 **/.venv-camera/
+**/.venv-control/
 **/.venv-windows/
 /upstream/.runtime-windows/
 **/.env
