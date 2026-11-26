@@ -11,6 +11,13 @@ nvdiffrast) have different requirements:
 Usage: python3 run_linux.py <mode> [arguments...]
 
 No mode sends robot motion without --execute, exactly as on Windows.
+
+demo1 baseline (verified 2026-11-26):
+- ``pose`` requires a usable DISPLAY because object selection always opens a cv2
+  window; it writes ``input.log`` and ``pose.log`` into the run folder so a camera
+  or inference failure can be read afterwards.
+- Start terminal A (follow-demo) first and terminal B (pose) second; only one A
+  may run at a time because the robot accepts a single Kortex control session.
 """
 import json
 import os

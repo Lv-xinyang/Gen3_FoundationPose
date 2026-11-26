@@ -1,4 +1,9 @@
-"""Preview and measure Gen3 COLOR RTSP only; no Kortex control connection."""
+"""Preview and measure Gen3 COLOR RTSP only; no Kortex control connection.
+
+demo1 baseline (verified 2026-11-26): the RTSP transport is forced to UDP because
+this robot drops an interleaved TCP session at ~37 s. Measured 27.3 FPS at
+640x480; that is the stream's own rate, not a host limitation.
+"""
 import argparse
 from collections import deque
 import datetime as dt

@@ -1,4 +1,12 @@
-"""Receive native Gen3 16-bit depth over RTSP; no Kortex/control connection."""
+"""Receive native Gen3 16-bit depth over RTSP; no Kortex/control connection.
+
+demo1 baseline (verified 2026-11-26):
+- Transport is ``udp`` first, ``tcp`` as fallback. This robot stops sending an
+  interleaved TCP RTSP session at ~36 s and never resumes, which looked like a
+  frozen camera; UDP runs past 60 s on the same direct wired link.
+- No automatic reconnect. A gap longer than 5 s (12 s before the first frame)
+  raises TimeoutError and the caller reports it; that is the original design.
+"""
 import argparse
 from collections import deque
 import datetime as dt

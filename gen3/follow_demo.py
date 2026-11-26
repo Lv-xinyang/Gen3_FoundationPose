@@ -4,6 +4,16 @@ Default is read-only; --execute enables G.
 
 Vision runs in a separate process so GPU inference never blocks the control loop.
 Boundary-only pauses of an enabled session can resume after three fresh valid frames.
+
+demo1 baseline (verified 2026-11-26):
+- The control loop targets a 50 ms period. One run reached 1294 velocity commands
+  with this rate, so it is kept as-is; the loop rate is not configurable here.
+- Per-tick feedback uses its own 800 ms RPC timeout; SendTwist/Stop keep 200 ms so
+  a missing Stop is reported quickly.
+- G is refused while a monitored joint is within its 0.5 deg reserve
+  (JOINT_n_NEAR_POSITION_LIMIT). That is a posture problem: move the arm further
+  from the limit, then teach T again and press G.
+- Only one instance may run: the robot accepts a single Kortex control session.
 """
 import argparse
 from dataclasses import asdict

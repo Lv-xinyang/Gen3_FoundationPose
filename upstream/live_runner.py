@@ -1,4 +1,10 @@
-"""Pipelined RGB-D inference and main-thread OpenCV display."""
+"""Pipelined RGB-D inference and main-thread OpenCV display.
+
+demo1 baseline: the display loop ends only on Q/Esc. The original FoundationPose
+code had no window-visibility check, and adding one stopped tracking whenever the
+freshly created window was not mapped yet, so it is deliberately absent. The
+pose publisher (``--publish-pose``) is what the follow demo consumes.
+"""
 from collections import deque
 import csv
 import json

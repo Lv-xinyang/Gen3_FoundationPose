@@ -1,4 +1,12 @@
-"""Gen3 RGB-D registration preview and loopback adapter for static pose experiments."""
+"""Gen3 RGB-D registration preview and loopback adapter for static pose experiments.
+
+demo1 baseline pairing policy (unchanged from the original design):
+- a pair needs strictly increasing colour/depth frame ids, both readers past
+  warmup, the older frame at most ``--max-age-ms`` (500 ms) old, and the two host
+  receive times at most ``--max-skew-ms`` (50 ms) apart;
+- each request waits 18 s for the first pair and 5 s afterwards, then raises
+  TimeoutError. Measured skew on this robot is 5-38 ms and pairing runs at ~27 Hz.
+"""
 import argparse
 from collections import deque
 import datetime as dt

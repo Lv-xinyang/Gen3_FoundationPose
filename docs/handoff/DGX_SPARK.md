@@ -129,6 +129,21 @@ ping -c 3 -I 192.168.1.11 192.168.1.10
 | 端口探测（源地址 192.168.1.11） | TCP 80、10000（Kortex）、554（RTSP）均 OPEN；`http://192.168.1.10` 返回 200 |
 | `python3 run_linux.py depth --seconds 5 --no-preview` | **失败**：`No completed state report`，深度流依赖 `read-state` 产生的标定报告 |
 
+### RTSP 传输方式实测（2026-11-26）
+
+这台机器人对 interleaved TCP 的 RTSP 会话有约 35 秒的硬性结束，之后**永不再发送**；UDP 无此问题。当前代码因此优先使用 UDP。
+
+| 传输 | 深度流 | 彩色流 |
+|---|---|---|
+| `protocols=tcp` | 1071 帧，**末帧 36.0 s 后停止** | 1008 帧，**末帧 37.1 s 后停止** |
+| `protocols=udp` | 1780 帧，末帧 60.1 s 仍在继续 | 1631 帧，末帧 60.1 s 仍在继续 |
+
+会话停止后立即重连即可恢复（首帧 0.38 s），所以这是传输层缺陷，不是相机硬件故障。修复位置：`gen3/depth.py` 的 `protocols=udp+tcp`，`gen3/camera.py` 的 `rtsp_transport;udp`。修复后端到端验证：`run_linux.py rgbd --seconds 60 --no-preview` 得到 **1638 对、`completed: true`、27.37 FPS、无 error**（修复前该命令必在约 36 秒失败）。
+
+### demo1 基线
+
+`git tag demo1`（提交 `5a89567`）是首次可演示版本：两路 UDP 取流、RGB-D 配对、位姿发布、跟随控制均可运行。实测到的最长跟随记录为一次运行发出 **1294 条速度指令**，最长位姿发布为 **2178 帧 / 26.86 FPS**。后续修改应基于该标签展开。
+
 ### 已验证（显示）
 
 `DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority` 下 OpenCV 能创建窗口（已用探针程序确认）。`:1` 会崩溃。窗口出现在接在 Spark 上的显示器，不出现在 SSH 客户端；SSH 会话默认 `DISPLAY` 为空，`run_linux.py pose` 在没有 `DISPLAY` 时按无窗口运行。
