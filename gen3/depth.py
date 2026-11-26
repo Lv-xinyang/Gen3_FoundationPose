@@ -77,7 +77,7 @@ def calibration_snapshot(path, ip):
         path = next((p for p in candidates
                      if json.loads(p.read_text(encoding='utf-8')).get('completed')), None)
     if path is None:
-        raise ValueError('No completed state report. Run .\\run_gen3.ps1 read-state first.')
+        raise ValueError(f'No completed state report. Run "{launcher_hint("read-state")}" first.')
     report = json.loads(path.read_text(encoding='utf-8'))
     if not report.get('completed') or report.get('robot_ip') != ip:
         raise ValueError('State report is incomplete or belongs to a different IP.')

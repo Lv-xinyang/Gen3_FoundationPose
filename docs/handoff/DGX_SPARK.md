@@ -121,6 +121,14 @@ ping -c 3 -I 192.168.1.11 192.168.1.10
 | `upstream/run_portable.py --source demo --max-frames 3` | register 3.10 s，track 0.035 s / 0.034 s（28–29 FPS） |
 | `upstream/check_gpu.py --device cuda --smoke-test` | `PASS: rasterizer, depth filter, refiner and scorer executed on cuda` |
 
+### 已验证（机械臂在线，只读取流）
+
+| 命令 | 结果 |
+|---|---|
+| `python3 run_linux.py camera --seconds 10 --no-preview` | 彩色 RTSP `rtsp://192.168.1.10/color`，640×480，接收 27.35 FPS，`backend=ffmpeg` |
+| 端口探测（源地址 192.168.1.11） | TCP 80、10000（Kortex）、554（RTSP）均 OPEN；`http://192.168.1.10` 返回 200 |
+| `python3 run_linux.py depth --seconds 5 --no-preview` | **失败**：`No completed state report`，深度流依赖 `read-state` 产生的标定报告 |
+
 ### 已验证（显示）
 
 `DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority` 下 OpenCV 能创建窗口（已用探针程序确认）。`:1` 会崩溃。窗口出现在接在 Spark 上的显示器，不出现在 SSH 客户端；SSH 会话默认 `DISPLAY` 为空，`run_linux.py pose` 在没有 `DISPLAY` 时按无窗口运行。
