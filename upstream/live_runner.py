@@ -13,6 +13,24 @@ from inference_device import DEVICE
 from live_pipeline import LivePipeline
 
 
+def window_gone(title, tracker, persist_s=5.0):
+    """True only when the display window is really gone.
+
+    The tracking window is created by the first imshow, and the window manager
+    may not have mapped it yet, so a single WND_PROP_VISIBLE read of 0 must not
+    end the run. A destroyed window still raises cv2.error and exits at once.
+    """
+    try:
+        visible = cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) >= 1
+    except cv2.error:
+        return True
+    if visible:
+        tracker.pop('since', None)
+        return False
+    since = tracker.setdefault('since', time.perf_counter())
+    return time.perf_counter() - since >= persist_s
+
+
 def replay_offset(frame_id, first_id, index, capture_fps):
     if capture_fps > 0:
         return index/capture_fps
@@ -108,6 +126,7 @@ def run_live(args, frames, est, out, to_origin, bbox):
     display_times = deque(maxlen=60)
     ages = deque(maxlen=60)
     display_deadline, report_at = time.perf_counter(), 0.
+    window_state = {}
     stats = {}
     vis = cv2.cvtColor(first[1], cv2.COLOR_RGB2BGR)
     try:
@@ -144,8 +163,9 @@ def run_live(args, frames, est, out, to_origin, bbox):
                 if display_deadline < now:
                     display_deadline = now+1/args.target_fps
             if args.display:
-                if (cv2.waitKey(1) & 255 in (27, ord('q')) or
-                        cv2.getWindowProperty('FoundationPose portable', cv2.WND_PROP_VISIBLE) < 1):
+                if cv2.waitKey(1) & 255 in (27, ord('q')):
+                    break
+                if window_gone('FoundationPose portable', window_state):
                     break
             if now >= report_at:
                 ui_fps = (len(display_times)-1)/(display_times[-1]-display_times[0]) if len(display_times) > 1 else 0.
