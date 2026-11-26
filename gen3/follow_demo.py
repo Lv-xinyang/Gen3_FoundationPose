@@ -20,6 +20,7 @@ from follow_preview import find_new_run, LatestSnapshot, validate_calibration
 from follow_state import BoundaryObservationError, DemoLimits, FollowState, ObservationError, demo_feedback
 from motion_test import TrialRobot
 from motion_trial import POSITION_CONTROL_MODES, configuration_modes, joint_delta, stop_and_observe
+from platform_io import getwch, kbhit, launcher_hint, require_interactive
 from preview_state import sdk_pose
 from probe import ROOT, output_directory, robot_address, save_json
 from read_state import DiagnosticError, detailed_error as safe_error
@@ -284,7 +285,6 @@ class FollowSession:
 
 
 def run(args, limits):
-    import msvcrt
     out = output_directory(prefix='follow-demo')
     debug = ROOT / 'upstream/debug'
     existing = set(debug.glob('gen3-pose-*'))
@@ -351,7 +351,7 @@ def run(args, limits):
                           'and keep the independent physical stop accessible.', flush=True)
                     print('Supervised demo: mounting geometry and image timing are approximate; '
                           'depth screening does not prove tracking is correct.', flush=True)
-                    print('Use a SECOND project PowerShell: .\\run_gen3.ps1 pose -RunArgs @(\'--publish-pose\')', flush=True)
+                    print('Use a SECOND project terminal: ' + launcher_hint('pose', '--publish-pose'), flush=True)
                     print('Camera: SPACE, outline the part, Enter. After box fits: THIS terminal T teaches, G starts/resumes; '
                           'P/SPACE pauses, R waits for a restarted camera while keeping the offset, Q/Esc exits. '
                           'Close camera with Q separately.', flush=True)
@@ -361,7 +361,7 @@ def run(args, limits):
                     previous = None
                     while True:
                         tick = time.monotonic()
-                        key = msvcrt.getwch().lower() if msvcrt.kbhit() else None
+                        key = getwch().lower() if kbhit() else None
                         if key == 'r':
                             session.stop('MANUAL_TRACKING_RESET')
                             state.reset_tracking(time.monotonic())
@@ -501,8 +501,7 @@ def main():
         assert command.twist.angular_z > 0 and hasattr(DemoRobot, 'send_decision')
         print(f'{limits.follow_mode} demo imports, limits and Kortex message OK. No robot connection opened.')
         return 0
-    if sys.platform != 'win32' or not sys.stdin.isatty():
-        parser.error('Use a local interactive Windows PowerShell for private login and T/G/P/Q controls.')
+    require_interactive(parser, 'T/G/P/Q')
     return run(args, limits)
 
 

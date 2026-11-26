@@ -18,6 +18,7 @@ from kortex_api.autogen.messages import Base_pb2
 from diagnose_warning import local_connection
 from motion_trial import (TrialPlan, check_feedback, configuration_modes, joint_delta, observe_idle, run_trial, stop_and_observe,
                           validate_configuration, validate_ik_path)
+from platform_io import getwch, kbhit, require_interactive
 from probe import output_directory, robot_address, save_json
 from read_state import (BaseClient, BaseCyclicClient, ControlConfigClient, DeviceConfigClient,
                         DeviceManagerClient, VisionConfigClient, RouterClientSendOptions,
@@ -176,11 +177,10 @@ def execute_if_confirmed(io, plan, before, initial, log, confirm, status, *, sto
                     command_attempts=0,commands_returned=0)
     # Normal operation can be cancelled with Q, Esc or Ctrl+C. Hard process kill
     # and total communication loss cannot be handled by this Python finally.
-    import msvcrt
     def cancel():
         if status.get('router_errors') or status.get('connection_timeout_observed'):
             raise DiagnosticError('Connection health changed during trial.')
-        return msvcrt.kbhit() and msvcrt.getwch().lower() in ('q','\x1b')
+        return kbhit() and getwch().lower() in ('q','\x1b')
     sample = io.feedback()
     pose, joints, *_ = check_feedback(sample, time.monotonic(), idle=True,
                                       command_connection_id=getattr(io,'connection_id',None))
@@ -325,8 +325,7 @@ def main():
             assert hasattr(cls,name), name
         print('Motion-test SDK schema and bounded-plan checks OK. No connection opened.')
         return 0
-    if sys.platform != 'win32' or not sys.stdin.isatty():
-        parser.error('Run in a local Windows PowerShell for private login and any explicit execution authorization.')
+    require_interactive(parser, 'Q/Esc cancel')
     return run(args)
 
 

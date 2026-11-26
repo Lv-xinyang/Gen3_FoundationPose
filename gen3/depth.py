@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from camera import receive_rate, write_png
+from platform_io import launcher_hint
 from probe import ROOT, output_directory, robot_address, save_json
 
 WINDOW = 'Gen3 depth | S save | Q / Esc exit'
@@ -34,7 +35,7 @@ def load_gstreamer():
         gi.require_version('GstVideo', '1.0')
         from gi.repository import Gst, GstVideo
     except (ImportError, ValueError) as exc:
-        raise RuntimeError('Depth components missing. Run .\\run_gen3.ps1 setup-depth first.') from exc
+        raise RuntimeError(f'Depth components missing. Install them with: {launcher_hint("setup-depth")}') from exc
     Gst.init(None)
     missing = [name for name in ('rtspsrc', 'rtpgstdepay', 'appsink')
                if Gst.ElementFactory.find(name) is None]

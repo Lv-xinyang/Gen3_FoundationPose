@@ -9,6 +9,7 @@ import numpy as np
 
 from diagnose_warning import local_connection
 from follow_core import inverse, rigid
+from platform_io import getwch, kbhit, launcher_hint, require_interactive
 from preview_state import FeedbackHistory, PreviewState, sdk_pose
 from probe import ROOT, output_directory, robot_address, save_json
 sys.path.insert(0, str(ROOT / 'upstream'))
@@ -101,7 +102,6 @@ def print_state(result):
 
 
 def run(args):
-    import msvcrt
     out = output_directory(prefix="follow-live")
     debug = ROOT / "upstream/debug"
     existing = set(debug.glob("gen3-pose-*"))
@@ -127,8 +127,8 @@ def run(args):
             mount = inverse(sdk_pose(tool, prefix="")) @ rigid(mount_config["T_E_C"])
             preview = PreviewState(mount, start_ns)
             print("Authenticated. Keep arm stationary; no motion commands exist in this program.", flush=True)
-            print("Open a SECOND PowerShell at the project folder and run:", flush=True)
-            print("  .\\run_gen3.ps1 pose -RunArgs @('--publish-pose')", flush=True)
+            print("Open a SECOND terminal at the project folder and run:", flush=True)
+            print(f"  {launcher_hint('pose', '--publish-pose')}", flush=True)
             print("After the box fits the part: focus THIS terminal, press T to set the reference.", flush=True)
             print("After an accidental controller movement: keep the arm still, press R here, then T when ready. R only resets this preview.", flush=True)
             print("Q exits this reader. Camera window Q exits the pose process separately.", flush=True)
@@ -138,7 +138,7 @@ def run(args):
                     (out / "targets.jsonl").open("w", encoding="utf-8") as target_log:
                 while not args.seconds or time.monotonic() - began < args.seconds:
                     tick = time.monotonic()
-                    key = msvcrt.getwch().lower() if msvcrt.kbhit() else None
+                    key = getwch().lower() if kbhit() else None
                     if key == "q":
                         status["exit_reason"] = "user_q"
                         break
@@ -203,8 +203,7 @@ def main():
         np.testing.assert_allclose(history.at(1.03), np.eye(4))
         print("Read-only preview imports and interpolation OK; no connection opened.")
         return 0
-    if sys.platform != "win32" or not sys.stdin.isatty():
-        parser.error("Run in a local interactive Windows PowerShell for private login and T/Q keys.")
+    require_interactive(parser, 'T/Q')
     return run(args)
 
 

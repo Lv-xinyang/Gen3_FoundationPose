@@ -305,12 +305,11 @@ class StopObservationTests(unittest.TestCase):
             return motion.observe_idle(*args,clock=robot.clock,sleep=robot.sleep,**kwargs)
         def trial(*args,**kwargs):
             return motion.run_trial(*args,clock=robot.clock,sleep=robot.sleep,**kwargs)
-        keyboard=SimpleNamespace(kbhit=lambda:False)
-        with patch.object(cli,'observe_idle',side_effect=idle), \
+        with patch.object(cli,'kbhit',lambda *args,**kwargs:False), \
+                patch.object(cli,'observe_idle',side_effect=idle), \
                 patch.object(cli,'stop_and_observe',side_effect=lambda io,log:self.observe(io,log)), \
                 patch.object(cli,'run_trial',side_effect=trial), \
-                patch.object(cli.time,'monotonic',side_effect=robot.clock), \
-                patch.dict(sys.modules,{'msvcrt':keyboard}):
+                patch.object(cli.time,'monotonic',side_effect=robot.clock):
             result=cli.execute_if_confirmed(robot,motion.TrialPlan('x'),robot.configuration(),
                     robot.feedback(),lambda row:None,lambda token:token,{})
         self.assertTrue(result['passed'],result)

@@ -10,12 +10,14 @@ import threading
 import time
 import zlib
 
+from platform_io import launcher_hint
+
 # Set before importing OpenCV. This affects this process only.
 os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;tcp'
 try:
     import cv2
 except ImportError:
-    raise SystemExit('Camera dependencies missing. Run .\\run_gen3.ps1 setup-camera first.')
+    raise SystemExit(f'Camera dependencies missing. Install them with: {launcher_hint("setup-camera")}')
 
 from probe import output_directory, robot_address, save_json
 
