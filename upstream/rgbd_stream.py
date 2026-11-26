@@ -58,11 +58,9 @@ class StreamUnavailableError(RuntimeError):
     """Local capture transport failed; the robot consumes no replacement pose."""
 
 
-def stream_frames(url, *, timeout=2., attempts=3, retry_delay=.05):
+def stream_frames(url, *, timeout=2., attempts=3):
     if not math.isfinite(timeout) or timeout <= 0 or type(attempts) is not int or attempts < 1:
         raise ValueError('Stream timeout and attempt count must be positive.')
-    if not math.isfinite(retry_delay) or retry_delay < 0:
-        raise ValueError('Retry delay must be finite and nonnegative.')
     parsed = urlparse(url)
     if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
         raise ValueError('The camera stream must use HTTP on this computer (loopback).')
@@ -100,7 +98,7 @@ def stream_frames(url, *, timeout=2., attempts=3, retry_delay=.05):
                             f'cause={type(exc).__name__}. Check input.stdout.log / input.stderr.log.') from exc
                     logging.warning('Local RGB-D transport interrupted (%s); reconnect %d/%d; '
                                     'no replacement frame is published.', type(exc).__name__, attempt, attempts - 1)
-                    time.sleep(retry_delay)
+                    time.sleep(.05)
             frame = decode_frame(packet)
             if not frame[0].isdigit():
                 raise ValueError('Stream frame IDs must be nonnegative integers.')

@@ -102,71 +102,29 @@ def preview_image(depth, scale, near, far):
 
 
 class DepthReader(threading.Thread):
-    MAX_RESTARTS = 5
-    RESTART_DELAY_S = 2.0
-
     def __init__(self, ip, out, expected_size):
         super().__init__(daemon=True)
         self.Gst, self.GstVideo = load_gstreamer()
-        self.ip, self.out, self.expected_size = ip, out, expected_size
+        self.out, self.expected_size = out, expected_size
         self.stop_event, self.lock = threading.Event(), threading.Lock()
         self.latest, self.error, self.caps = None, None, None
         self.count, self.measured_ns, self.recent_ns, self.pts = 0, [], deque(maxlen=60), []
-        self.restarts, self.pipeline = [], None
-        self._build()
-
-    def _build(self):
         # Keep the source's GRAY16_LE samples; never convert them to an 8-bit video.
         self.pipeline = self.Gst.parse_launch(
-            f'rtspsrc location=rtsp://{self.ip}/depth protocols=tcp latency=100 '
+            f'rtspsrc location=rtsp://{ip}/depth protocols=tcp latency=100 '
             'tcp-timeout=5000000 teardown-timeout=1000000000 ! rtpgstdepay ! '
             'video/x-raw,format=GRAY16_LE ! appsink name=depth_sink '
             'max-buffers=1 drop=true sync=false wait-on-eos=false')
         self.sink = self.pipeline.get_by_name('depth_sink')
         self.bus = self.pipeline.get_bus()
 
-    def _teardown(self):
-        if self.pipeline is not None:
-            try:
-                self.pipeline.set_state(self.Gst.State.NULL)
-            except Exception:
-                pass
-
     def run(self):
-        """Reconnect a stalled depth stream instead of ending the whole capture."""
-        attempts = 0
-        try:
-            while not self.stop_event.is_set():
-                try:
-                    self._capture_once()
-                    return
-                except (TimeoutError, RuntimeError) as exc:
-                    if self.stop_event.is_set():
-                        return
-                    attempts += 1
-                    self.restarts.append(dict(attempt=attempts,
-                                              reason=f'{type(exc).__name__}: {exc}',
-                                              host_s=time.monotonic()))
-                    if attempts > self.MAX_RESTARTS:
-                        raise
-                    print(f'Depth stream stalled ({exc}); reconnecting '
-                          f'{attempts}/{self.MAX_RESTARTS}.', flush=True)
-                    self._teardown()
-                    time.sleep(self.RESTART_DELAY_S)
-                    self._build()
-        except Exception as exc:
-            self.error = f'{type(exc).__name__}: {exc}'
-        finally:
-            self._teardown()
-
-    def _capture_once(self):
         Gst, first_ns = self.Gst, None
         try:
             if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError('Could not start the depth stream.')
             last_frame = time.monotonic()
-            # Append: a reconnect must keep the frames already logged.
-            with (self.out / 'frames.jsonl').open('a', encoding='utf-8') as log:
+            with (self.out / 'frames.jsonl').open('w', encoding='utf-8') as log:
                 while not self.stop_event.is_set():
                     message = self.bus.timed_pop_filtered(0, Gst.MessageType.ERROR | Gst.MessageType.EOS)
                     if message:
@@ -176,9 +134,7 @@ class DepthReader(threading.Thread):
                         raise RuntimeError('Depth stream ended.')
                     sample = self.sink.emit('try-pull-sample', 100_000_000)
                     if sample is None:
-                        # Reconnect quickly: the pairing layer waits 15 s, and a
-                        # restart needs ~2 s delay plus warmup after this.
-                        if time.monotonic() - last_frame > (12 if first_ns is None else 2.5):
+                        if time.monotonic() - last_frame > (12 if first_ns is None else 5):
                             raise TimeoutError('No depth frames. Check connectivity and close other depth viewers.')
                         continue
                     now = time.monotonic_ns()
@@ -217,9 +173,10 @@ class DepthReader(threading.Thread):
                             self.recent_ns.append(now)
                             self.pts.append(pts)
                         self.latest = (depth, entry)
+        except Exception as exc:
+            self.error = f'{type(exc).__name__}: {exc}'
         finally:
-            # Let failures propagate to run(), which owns the reconnect policy.
-            self._teardown()
+            self.pipeline.set_state(Gst.State.NULL)
 
     def current(self):
         with self.lock:
@@ -342,7 +299,6 @@ def capture(args):
                         report['error'] = f'Depth save failed: {exc}'
                 if reader.error:
                     report['error'] = reader.error
-                report['depth_restarts'] = reader.restarts
         if not args.no_preview:
             cv2.destroyAllWindows()
         report['stopped_by_user'] = user_stopped

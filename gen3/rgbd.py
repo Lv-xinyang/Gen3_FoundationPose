@@ -91,9 +91,7 @@ class Adapter:
             self.cap.release()
 
     def next(self, stop):
-        # The first pair waits for warmup; afterwards allow the depth reader's
-        # own reconnect (2.5 s stall + 2 s delay + warmup) to finish.
-        deadline = time.monotonic() + (18 if self.count == 0 else 15)
+        deadline = time.monotonic() + (18 if self.count == 0 else 5)
         while not stop.is_set():
             for worker in (self.color, self.depth):
                 if worker.error:
@@ -236,22 +234,11 @@ def run(args):
         def log_message(self, *args):
             pass
 
-    gaps = []
     def acquire():
         try:
             with (out / 'pairs.jsonl').open('w', encoding='utf-8') as log:
                 while not stop.is_set():
-                    try:
-                        packet = adapter.next(stop)
-                    except TimeoutError as exc:
-                        # A single pairing gap must not end the whole service: the
-                        # HTTP handler already answers 503 per request, and the
-                        # consumers retry. Only a dead reader stays fatal.
-                        gaps.append(time.monotonic())
-                        print(f'RGB-D pairing gap ({exc}); service keeps running.', flush=True)
-                        if len(gaps) > 60:
-                            raise
-                        continue
+                    packet = adapter.next(stop)
                     if packet is None:
                         break
                     entry = packet['metadata']
