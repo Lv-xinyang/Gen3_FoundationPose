@@ -61,8 +61,8 @@ bash upstream/setup_spark.sh
 随后使用真实权重处理三帧 RGB-D 数据。这个模式可以在 SSH 里直接运行，输出目录会自动生成。
 
 ```bash
-source ~/.local/share/foundationpose/.venv-spark/bin/activate
-python upstream/run_portable.py --device cuda --source demo --max-frames 3
+# 环境已在 ~/FoundationPose/.venv（见第 5 节），无需 activate
+~/FoundationPose/.venv/bin/python upstream/run_portable.py --device cuda --source demo --max-frames 3
 ```
 
 成功时应看到首帧 `register`、两帧 `track` 和 `Saved 3 frames to ...`。输出目录的 `track_vis/` 有叠加了模型框的图片，`ob_in_cam/` 有位姿，`timings.csv` 有每帧耗时。可以在 Windows 用 VS Code Remote - SSH 打开该目录查看图片。
@@ -72,3 +72,43 @@ python upstream/run_portable.py --device cuda --source demo --max-frames 3
 本入口覆盖已知 CAD 的离线模型推理。现有 Gen3 闭环 Demo 在 Windows 上联调过。要把整套 Demo 搬到 Spark，还需适配 PowerShell 启动器和终端按键，验证 Kortex SDK 与 GStreamer 深度流，重新读取机械臂与相机标定。Gen3 的交互式圈选需要图形会话，届时可以用接在 Spark 上的显示器或已配置的远程桌面。建议依次验证离线推理、只读 RGB-D 取流、位姿跟踪，再评估闭环。
 
 目前在 Windows 工作区准备了安装入口和源码包，Spark 真机安装、样例推理和硬件联调均待实测。
+
+## 5. Linux 部署实测状态（2026-11-26）
+
+本节只记录已经跑出结果的事实；未执行过的步骤不在此列出，也不代替 `RUNBOOK.md` 的操作规则。
+
+### 环境（已安装）
+
+| 项 | 实际值 |
+|---|---|
+| 推理环境 | `~/FoundationPose/.venv`，Python 3.12.14，torch 2.13.0+cu132，CUDA 可用，capability (12,1) |
+| 控制环境 | `~/FoundationPose/.venv-control`，`--system-site-packages`，因此可见系统 `gi`/GStreamer 1.24.2 |
+| Kortex SDK | kortex-api 2.8.0.post5，protobuf 3.20.0（纯 Python wheel），deprecated 1.2.7 |
+| 相机依赖 | numpy 2.2.6、opencv-python 4.11.0.86、scipy 1.15.3 |
+| 推理依赖 | open3d 0.20.0、trimesh 4.7.4、warp-lang 1.19.0、h5py 3.14.0、scikit-learn 1.7.2 等 |
+| nvdiffrast | 0.4.0，`TORCH_CUDA_ARCH_LIST=12.1` 从源码编译，编译耗时约 2 分钟 |
+| 系统包 | `python3.12-dev`、`python3-gi`、`gir1.2-gstreamer-1.0`、`gir1.2-gst-plugins-base-1.0`、`libgstreamer*-dev`、`gstreamer1.0-plugins-base/good/libav`、`libgfortran5`、`libsm6`、`libxext6`、`libxrender1` |
+
+当前环境**不是**用 `upstream/setup_spark.sh` 建的：该脚本会另建 `~/.local/share/foundationpose/.venv-spark` 并下载 torch 2.10。上述环境基于机器上已有的 torch 2.13 扩展，只补装缺包并重编 nvdiffrast，因此磁盘上不存在 `.venv-spark`。
+
+### 已验证（离线，无需机械臂）
+
+| 命令 | 结果 |
+|---|---|
+| `python3 run_linux.py check` | depth / follow-demo / follow-preview / gpu 四项全 PASS |
+| `python3 run_linux.py test` | 208 个用例通过，2 个跳过，耗时 10.9 s |
+| `python3 run_linux.py follow-demo --follow-mode pose --simulate` | `passed=True`，143 条虚拟指令，0 次机器人连接 |
+| `upstream/run_portable.py --source demo --max-frames 3` | register 3.10 s，track 0.035 s / 0.034 s（28–29 FPS） |
+| `upstream/check_gpu.py --device cuda --smoke-test` | `PASS: rasterizer, depth filter, refiner and scorer executed on cuda` |
+
+### 已验证（显示）
+
+`DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority` 下 OpenCV 能创建窗口（已用探针程序确认）。`:1` 会崩溃。窗口出现在接在 Spark 上的显示器，不出现在 SSH 客户端；SSH 会话默认 `DISPLAY` 为空，`run_linux.py pose` 在没有 `DISPLAY` 时按无窗口运行。
+
+### 未验证（阻塞在硬件或后续联调）
+
+- 机械臂链路：`192.168.1.10` 在 2026-11-26 从 Spark 探测为不可达（ping 失败，TCP 10000 / 554 / 8554 均不通）。Spark 侧 `192.168.1.123` 走 `wlP9s9`，与设备同网段但无应答。
+- 彩色/深度 RTSP 取流（`rgbd.py`、`camera.py`、`depth.py` 的实机运行）。
+- 交互式圈选与位姿发布（`run_linux.py pose --publish-pose`）。
+- 只读预览、跟随闭环、单轴运动测试的真实运行。
+- 完整权重缺口：`upstream/weights/no_diffusion/2024-01-11-20-02-45/model_best.pth` 本地缺失（只有残片）。
