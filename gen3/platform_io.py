@@ -5,6 +5,12 @@ Windows reads keys through ``msvcrt``; POSIX reads them through
 ``getwch()`` contract, so the interactive demo loops are identical on either
 platform.  ``launcher_hint()`` keeps user-facing instructions correct for the
 platform the operator is typing on.
+
+On POSIX a single-key loop must not toggle terminal modes per keystroke: the
+default ``tty.setcbreak`` flush (TCSAFLUSH) discards the character that woke
+the loop, and the following read then blocks until another key arrives.  Call
+``start_keyboard()`` once before the loop instead; echo and line buffering stay
+off until ``stop_keyboard()`` or interpreter exit.
 """
 import os
 import sys
@@ -22,10 +28,55 @@ if WINDOWS:
         """Read one key without echo; arrow keys report a 0x00/0xE0 prefix."""
         return msvcrt.getwch()
 
+    def start_keyboard():
+        """msvcrt already reads single keys without echo; nothing to configure."""
+
+    def stop_keyboard():
+        """Counterpart of start_keyboard() on Windows."""
+
 else:
+    import atexit
     import select
     import termios
-    import tty
+
+    _fd = None
+    _saved = None
+
+    def _enter_keyboard():
+        global _fd, _saved
+        if _saved is not None:
+            return
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        mode = termios.tcgetattr(fd)
+        # No echo and no line buffering, but keep ISIG so Ctrl+C still works.
+        mode[3] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN)
+        mode[6][termios.VMIN] = 1
+        mode[6][termios.VTIME] = 0
+        # TCSANOW deliberately: TCSAFLUSH would drop a key pressed just before
+        # this call and the read below would then wait forever.
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        _fd, _saved = fd, saved
+
+    def _leave_keyboard():
+        global _fd, _saved
+        if _saved is None:
+            return
+        fd, saved = _fd, _saved
+        _fd = _saved = None
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        except termios.error:
+            pass
+
+    def start_keyboard():
+        """Single-key, no-echo mode for the rest of the session; restored at exit."""
+        _enter_keyboard()
+        atexit.register(_leave_keyboard)
+
+    def stop_keyboard():
+        """Restore the terminal before interactive output that expects echo."""
+        _leave_keyboard()
 
     def kbhit(timeout=0.0):
         """True when a key is waiting; waits up to timeout seconds."""
@@ -36,20 +87,21 @@ else:
 
     def getwch():
         """Read one key without echo; arrow/function keys report '\\x00'."""
+        if not _tty_stdin():
+            raise RuntimeError('stdin is not a terminal')
+        if _saved is None:
+            # Fallback for callers that did not call start_keyboard() first.
+            _enter_keyboard()
+            atexit.register(_leave_keyboard)
         fd = sys.stdin.fileno()
-        previous = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            char = os.read(fd, 1).decode('utf-8', 'replace')
-            if char == '\x1b' and kbhit(0.02):
-                # Consume the rest of a CSI/SS3 sequence so an arrow key is not
-                # mistaken for Esc (which exits the demo).
-                while kbhit(0.005):
-                    os.read(fd, 1)
-                return '\x00'
-            return char
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        char = os.read(fd, 1).decode('utf-8', 'replace')
+        if char == '\x1b' and kbhit(0.02):
+            # Consume the rest of a CSI/SS3 sequence so an arrow key is not
+            # mistaken for Esc (which exits the demo).
+            while kbhit(0.005):
+                os.read(fd, 1)
+            return '\x00'
+        return char
 
 
 def _tty_stdin():

@@ -9,7 +9,7 @@ import numpy as np
 
 from diagnose_warning import local_connection
 from follow_core import inverse, rigid
-from platform_io import getwch, kbhit, launcher_hint, require_interactive
+from platform_io import getwch, kbhit, launcher_hint, require_interactive, start_keyboard
 from preview_state import FeedbackHistory, PreviewState, sdk_pose
 from probe import ROOT, output_directory, robot_address, save_json
 sys.path.insert(0, str(ROOT / 'upstream'))
@@ -134,6 +134,7 @@ def run(args):
             print("Q exits this reader. Camera window Q exits the pose process separately.", flush=True)
             last_print, last_discovery, prior_state = 0., 0., None
             began = time.monotonic()
+            start_keyboard()
             with (out / "feedback.jsonl").open("w", encoding="utf-8") as feedback_log, \
                     (out / "targets.jsonl").open("w", encoding="utf-8") as target_log:
                 while not args.seconds or time.monotonic() - began < args.seconds:

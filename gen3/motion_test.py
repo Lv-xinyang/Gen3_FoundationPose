@@ -18,7 +18,7 @@ from kortex_api.autogen.messages import Base_pb2
 from diagnose_warning import local_connection
 from motion_trial import (TrialPlan, check_feedback, configuration_modes, joint_delta, observe_idle, run_trial, stop_and_observe,
                           validate_configuration, validate_ik_path)
-from platform_io import getwch, kbhit, require_interactive
+from platform_io import getwch, kbhit, require_interactive, start_keyboard
 from probe import output_directory, robot_address, save_json
 from read_state import (BaseClient, BaseCyclicClient, ControlConfigClient, DeviceConfigClient,
                         DeviceManagerClient, VisionConfigClient, RouterClientSendOptions,
@@ -262,6 +262,7 @@ def run(args):
                 return input(f'To execute this ONE trial, type {token} (anything else cancels): ').strip()
             # Persist the requested plan before entering any mutation path.
             save_json(out/'report.json',report)
+            start_keyboard()
             report['phase'] = 'local_confirmation_and_trial'
             report['trial'] = execute_if_confirmed(io,plan,config,initial,log,confirm,report,stop_only=args.stop_only)
             report['outcome'] = report['trial']['outcome']

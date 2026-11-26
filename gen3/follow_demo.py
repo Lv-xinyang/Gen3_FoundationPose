@@ -20,7 +20,7 @@ from follow_preview import find_new_run, LatestSnapshot, validate_calibration
 from follow_state import BoundaryObservationError, DemoLimits, FollowState, ObservationError, demo_feedback
 from motion_test import TrialRobot
 from motion_trial import POSITION_CONTROL_MODES, configuration_modes, joint_delta, stop_and_observe
-from platform_io import getwch, kbhit, launcher_hint, require_interactive
+from platform_io import getwch, kbhit, launcher_hint, require_interactive, start_keyboard
 from preview_state import sdk_pose
 from probe import ROOT, output_directory, robot_address, save_json
 from read_state import DiagnosticError, detailed_error as safe_error
@@ -359,6 +359,7 @@ def run(args, limits):
                     pose_reader = None
                     discovery_at = print_at = 0.
                     previous = None
+                    start_keyboard()
                     while True:
                         tick = time.monotonic()
                         key = getwch().lower() if kbhit() else None
