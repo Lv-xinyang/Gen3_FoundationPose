@@ -13,7 +13,9 @@ import zlib
 from platform_io import launcher_hint
 
 # Set before importing OpenCV. This affects this process only.
-os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;tcp'
+# The robot drops an interleaved TCP RTSP session after ~35 s (measured on both
+# colour and depth), so prefer UDP on this direct wired segment.
+os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;udp'
 try:
     import cv2
 except ImportError:

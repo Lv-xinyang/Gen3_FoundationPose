@@ -110,8 +110,12 @@ class DepthReader(threading.Thread):
         self.latest, self.error, self.caps = None, None, None
         self.count, self.measured_ns, self.recent_ns, self.pts = 0, [], deque(maxlen=60), []
         # Keep the source's GRAY16_LE samples; never convert them to an 8-bit video.
+        # UDP first: this robot's RTSP server drops an interleaved TCP session
+        # after ~35 s (measured on both streams), which looked like a camera
+        # freeze. The link is a direct wired 1 Gb segment, so UDP loss is not a
+        # concern; tcp stays as a fallback if UDP is unavailable.
         self.pipeline = self.Gst.parse_launch(
-            f'rtspsrc location=rtsp://{ip}/depth protocols=tcp latency=100 '
+            f'rtspsrc location=rtsp://{ip}/depth protocols=udp,tcp latency=100 '
             'tcp-timeout=5000000 teardown-timeout=1000000000 ! rtpgstdepay ! '
             'video/x-raw,format=GRAY16_LE ! appsink name=depth_sink '
             'max-buffers=1 drop=true sync=false wait-on-eos=false')
