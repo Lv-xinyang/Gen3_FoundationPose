@@ -80,12 +80,29 @@ class PosePublisher:
                       **payload)
         write_snapshot(self.path, packet)
 
-    def publish(self, frame, pose, stage):
+    def publish(self, frame, pose, stage, *, health=None):
         with self.lock:
             if not self.closed:
-                self._publish(frame, normalize_pose(pose), stage)
+                self._publish(frame, normalize_pose(pose), stage, health=health)
 
-    def _publish(self, frame, pose, stage):
+    def publish_lost(self, frame, reason, *, health=None):
+        with self.lock:
+            if not self.closed:
+                frame_id, rgb, _, k, _ = frame
+                self.sequence += 1
+                self.write(dict(
+                    status='lost',
+                    frame=str(frame_id),
+                    stage='lost',
+                    reason=str(reason),
+                    health=health,
+                    source=getattr(frame_id, 'source_metadata', None),
+                    K=np.asarray(k).tolist(),
+                    image_size=[int(rgb.shape[1]), int(rgb.shape[0])],
+                    convention='object_to_camera; OpenCV axes; translation in metres',
+                ))
+
+    def _publish(self, frame, pose, stage, *, health=None):
         frame_id, rgb, depth, k, _ = frame
         self.sequence += 1
         quality = (depth_support(depth, k, pose, self.bounds, self.box_to_object)
@@ -102,6 +119,7 @@ class PosePublisher:
                     surface['quality'] = depth_support(depth, k, surface['T_C_O'], self.bounds, self.box_to_object)
         self.write(dict(status='pose', frame=str(frame_id), stage=stage,
                         quality=quality, position=position, surface_position=surface,
+                        health=health,
                         source=getattr(frame_id, 'source_metadata', None),
                         T_C_O=np.asarray(pose).tolist(), K=np.asarray(k).tolist(),
                         image_size=[int(rgb.shape[1]), int(rgb.shape[0])],

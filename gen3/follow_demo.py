@@ -1,373 +1,280 @@
-"""Gen3 position following with fixed taught TCP attitude; optional full-pose mode.
+"""Gen3 6D / XYZ pose follower (minimal baseline).
 
-Default is read-only; --execute enables G.
+Default is read-only; pass --execute to enable sending SendTwistCommand after
+pressing T (teach) and G (go).
 
-Vision runs in a separate process so GPU inference never blocks the control loop.
-Boundary-only pauses of an enabled session can resume after three fresh valid frames.
-
-demo1 baseline (verified 2026-11-26):
-- The control loop targets a 50 ms period. One run reached 1294 velocity commands
-  with this rate, so it is kept as-is; the loop rate is not configurable here.
-- Per-tick feedback uses its own 800 ms RPC timeout; SendTwist/Stop keep 200 ms so
-  a missing Stop is reported quickly.
-- G is refused while a monitored joint is within its 0.5 deg reserve
-  (JOINT_n_NEAR_POSITION_LIMIT). That is a posture problem: move the arm further
-  from the limit, then teach T again and press G.
-- Only one instance may run: the robot accepts a single Kortex control session.
+Speed limits default to the robot firmware's current soft_limits (read at
+startup from Kortex). Optional software overrides can be set in
+gen3/config/follow_config.json or via CLI flags.
 """
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
-import sys
 import time
 
 import numpy as np
 
+from config import (DEFAULT_CONFIG_PATH, FollowConfig, extract_robot_twist_limits,
+                    load_config, resolve_control_limits)
 from diagnose_warning import local_connection
-from follow_core import inverse, kortex_preview_message, pose_error, rigid
-from follow_preview import find_new_run, LatestSnapshot, validate_calibration
-from follow_state import BoundaryObservationError, DemoLimits, FollowState, ObservationError, demo_feedback
+from follow_core import ControlLimits, VelocityDecision, inverse, kortex_twist_message, pose_error, rigid
+from follow_preview import LatestSnapshot, find_new_run, validate_calibration
+from follow_state import FollowState, ObservationError, PoseLostError
 from motion_test import TrialRobot
-from motion_trial import POSITION_CONTROL_MODES, configuration_modes, joint_delta, stop_and_observe
+from motion_trial import stop_robot, validate_configuration
 from platform_io import getwch, kbhit, launcher_hint, require_interactive, start_keyboard
 from preview_state import sdk_pose
 from probe import ROOT, output_directory, robot_address, save_json
 from read_state import DiagnosticError, detailed_error as safe_error
 
 
-def validate_demo_configuration(config, limits):
-    """One startup read; no tiny-jog IK gates or hardcoded tool mass comparison."""
-    meta = config['metadata']
-    modes = configuration_modes(config)
-    if (config['sdk_version'] != '2.8.0.post5' or meta.get('actuator_count') != 7 or
-            not meta['firmware_bundle']['main_bundle_version'].startswith('2.8.0') or
-            meta['product_configuration']['vision_module_type'] != 'VISION_MODULE_TYPE_L53_2D3D'):
-        raise DiagnosticError('This demo requires the reviewed 7-DOF Gen3 vision / Kortex 2.8 configuration.')
-    if (modes['operating_mode'] != 'RUN_MODE' or modes['servoing_mode'] != 'SINGLE_LEVEL_SERVOING' or
-            modes['control_mode'] not in POSITION_CONTROL_MODES):
-        raise DiagnosticError(f'Unsupported modes: {modes}. No mode is changed automatically.')
-    sdk_pose(meta['tool_configuration']['tool_transform'], prefix='')
-    rows = [config['hard_limits']] + [row for row in config['soft_limits']['kinematic_limits_list']
-                                    if row['control_mode'] == 'CARTESIAN_JOYSTICK']
-    if len(rows) != 2:
-        raise DiagnosticError('Cartesian joystick limits unavailable.')
-    for row in rows:
-        linear, angular = row.get('twist_linear', float('nan')), row.get('twist_angular', float('nan'))
-        if (not np.isfinite([linear, angular]).all() or linear < limits.speed_mm_s / 1000 or
-                angular < limits.angular_deg_s):
-            raise DiagnosticError('Configured Cartesian speed limits are below this demo request.')
-        joints = row.get('joint_speed_limits', [])
-        if (len(joints) != 7 or not np.isfinite(joints).all()
-                or min(joints) < limits.joint_speed_reference_deg_s()):
-            raise DiagnosticError('Seven configured joint speed limits must cover the demo joint-speed reference.')
-
-
 class DemoRobot(TrialRobot):
-    """Separate 6D adapter: the independent 2 mm jog's limits are unchanged."""
-    def __init__(self, router, limits, audit=None):
-        super().__init__(router, audit)
-        self.limits = limits.velocity_limits()
+    """Kortex adapter using resolved ControlLimits (robot soft_limits + optional overrides)."""
+    def __init__(self, router, limits, robot_cfg=None, audit=None):
+        super().__init__(router, audit, robot_cfg=robot_cfg)
+        self.limits = limits
 
     def send_decision(self, decision):
-        command = kortex_preview_message(decision, self.limits)
+        command = kortex_twist_message(decision, self.limits)
         self.base.SendTwistCommand(command, options=self.motion_options)
 
 
-def observe_demo_stationary(io, log, *, clock=time.monotonic, sleep=time.sleep):
-    began, origin, samples = clock(), None, 0
-    while clock() - began < .5:
-        tick = clock()
-        sample = io.feedback()
-        pose, joints, *_ = demo_feedback(sample, clock(), stationary=True)
-        if origin is None:
-            origin = pose, joints
-        dp, dr = pose_error(pose, origin[0])
-        if (np.linalg.norm(dp) > .0005 or np.linalg.norm(dr) > np.deg2rad(.2) or
-                np.max(np.abs(joint_delta(joints, origin[1]))) > .2):
-            raise DiagnosticError('Robot moved during startup; leave all other controllers untouched.')
-        log(dict(kind='startup_stationary', **sample))
-        samples += 1
-        sleep(max(0, .05 - (clock() - tick)))
-    if samples < 8:
-        raise DiagnosticError('Insufficient fresh stationary startup feedback.')
-
-
 class FollowSession:
-    """Orchestration shared by the real loop and deterministic simulated tests."""
-    def __init__(self, io, state, execute, log, status, *, clock=time.monotonic, sleep=time.sleep):
-        self.io, self.state, self.execute = io, state, execute
-        self.log, self.status, self.clock, self.sleep = log, status, clock, sleep
+    """Control-loop orchestration shared by real runs and offline simulation."""
+    def __init__(self, io, state, execute, log, status, *, clock=time.monotonic):
+        self.io = io
+        self.state = state
+        self.execute = execute
+        self.log = log
+        self.status = status
+        self.clock = clock
         self.stop_needed = False
-        self.auto_resume_boundary = False
+        self.waiting_relocalize = False
         status.update(command_attempts=0, commands_returned=0, stops=[])
 
-    def initialize_stop(self):
-        if not self.execute:
-            return
-        result = stop_and_observe(self.io, self.log, clock=self.clock, sleep=self.sleep)
-        self.status['initial_stop'] = result
-        if not result['stop_rpc_returned'] or not result['observed_stationary']:
-            raise DiagnosticError('Initial Stop not confirmed; no velocity command sent. See initial_stop in report.')
-        self.state.connection_id = self.io.connection_id
-
-    def stop(self, reason, *, auto_resume=False):
-        was_active = self.state.active
-        may_resume = auto_resume and (was_active or self.auto_resume_boundary)
-        self.auto_resume_boundary = False
+    def stop(self, reason, *, wait_relocalize=False):
+        was_active = self.state.active or self.waiting_relocalize
+        will_wait = bool(wait_relocalize and was_active and self.state.config.control.auto_resume_on_relocalize)
+        self.waiting_relocalize = will_wait
         self.state.pause(reason)
-        self.status['last_state'] = dict(active=False, reason=reason, good_frames=0)
+        self.status['last_state'] = dict(active=False, reason=reason, waiting_relocalize=will_wait)
         if self.execute and self.stop_needed:
-            # Consume the request before observing: never retry automatically.
             self.stop_needed = False
-            result = stop_and_observe(self.io, self.log, clock=self.clock, sleep=self.sleep)
+            result = stop_robot(self.io, self.log, clock=self.clock)
             self.status['stops'].append(dict(reason=reason, **result))
-            if not result['stop_rpc_returned'] or not result['observed_stationary']:
-                raise DiagnosticError('Stop not confirmed. Use the independent physical stop if the arm moves; do not resume.')
-            if may_resume:
-                # The stop confirmation blocked normal feedback collection. Use
-                # only its validated reads to bracket subsequent camera images.
-                history = self.state.history
-                for sample in result['observations']:
-                    if not sample['accepted'] or 'recording_error' in sample:
-                        continue
-                    request_ns, receive_ns = (round(sample[key] * 1e9) for key in ('request_s', 'receive_s'))
-                    if not history.samples or (request_ns + receive_ns) / 2e9 > history.samples[-1][0]:
-                        history.add(request_ns, receive_ns, sdk_pose(sample['feedback']['base']))
+            if not result['stop_rpc_returned']:
+                raise DiagnosticError('Stop RPC failed. Use the physical E-stop if the arm is moving.')
             if was_active and reason not in ('USER_EXIT', 'SESSION_EXIT'):
-                resume_hint = ('Waiting for three fresh valid frames to resume.' if may_resume
-                               else 'When tracking is valid, press G to resume.')
-                print(f'PAUSED: {reason}. Stop confirmed. {resume_hint}', flush=True)
-        self.auto_resume_boundary = may_resume
-        self.status['last_state']['auto_resume_boundary'] = may_resume
+                hint = ('Waiting for vision auto-relocalization (P cancels).'
+                        if will_wait else 'Press G to resume when ready.')
+                print(f'PAUSED: {reason}. Stop sent. {hint}', flush=True)
 
     def tick(self, packet, key=None):
         if key in ('t', 'r'):
-            self.auto_resume_boundary = False
+            self.waiting_relocalize = False
         if key in ('p', ' ', 'q', '\x1b'):
             self.stop('USER_PAUSE' if key in ('p', ' ') else 'USER_EXIT')
             return key not in ('q', '\x1b')
         if self.status.get('router_errors') or self.status.get('connection_timeout_observed'):
-            self.auto_resume_boundary = False
+            self.waiting_relocalize = False
             raise DiagnosticError('Robot connection health changed.')
+
         sample = self.io.feedback()
         try:
             self.state.feedback(sample, self.clock())
         except (DiagnosticError, ObservationError) as exc:
-            self.auto_resume_boundary = False
-            # Keep the rejected sample in memory before the outer finally stops
-            # the robot. Do not delay Stop with file I/O or lose this exact frame.
+            self.waiting_relocalize = False
             self.status['rejected_feedback'] = dict(error=safe_error(exc), **sample)
-            self.status['joint_governor'] = dict(self.state.joint_governor.status)
             raise
-        # Resolve the latest pose AFTER the blocking feedback RPC. A snapshot
-        # read before that RPC can miss a newer inference result by one tick.
+
         if callable(packet):
             packet = packet()
         row = dict(kind='follow_tick', **sample, pose_packet=packet, key=key,
-                   joint_governor=dict(self.state.joint_governor.status))
-        self.status['joint_governor'] = row['joint_governor']
-        # Report the age of the packet actually inspected, even when stale or
-        # invalid. Previously the status line kept the last VALID packet's age.
+                   warnings=self.state.warnings)
         self.status['telemetry'] = {}
         source = packet.get('source') if isinstance(packet, dict) else None
         stamp = source.get('older_host_receive_ns') if isinstance(source, dict) else None
         if type(stamp) is int:
-            row['receipt_age_ms'] = (self.clock() - stamp / 1e9) * 1000
+            row['receipt_age_ms'] = (self.clock() - stamp / 1e9) * 1000.0
             self.status['telemetry']['receipt_age_ms'] = row['receipt_age_ms']
+
         try:
-            observation = self.state.inspect(packet, self.clock(), recovering_boundary=self.auto_resume_boundary)
+            observation = self.state.inspect(packet, self.clock())
         except DiagnosticError:
-            self.auto_resume_boundary = False
+            self.waiting_relocalize = False
             raise
-        except ObservationError as exc:
-            if self.state.boundary_since is not None:
-                row.update(boundary_frames=self.state.boundary_frames,
-                           boundary_elapsed_s=self.clock() - self.state.boundary_since)
-            self.stop(str(exc), auto_resume=isinstance(exc, BoundaryObservationError) and key not in ('r', 't'))
+        except PoseLostError as exc:
+            self.stop(str(exc), wait_relocalize=key not in ('t', 'r'))
             if key in ('t', 'g'):
                 self.key_result(key, False, str(exc))
-            self.log(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=self.auto_resume_boundary))
+            self.log(dict(row, state='WAITING_RELOCALIZE' if self.waiting_relocalize else 'PAUSED',
+                          reason=str(exc)))
             return True
-        row.update(frame=observation['frame'], T_B_P=observation['part'].tolist(),
-                   visible_box_fraction=observation['visible_box_fraction'],
-                   boundary_pending=observation['boundary_pending'],
-                   boundary_reason=observation['boundary_reason'],
-                   boundary_frames=observation['boundary_frames'],
-                   T_B_P_unfiltered=observation['raw_part'].tolist(),
-                   rotation_filter_error_deg=observation['rotation_filter_error_deg'],
-                   target_hold=observation['target_hold'],
-                   target=observation['target'].tolist() if observation['target'] is not None else None,
-                   raw_target=observation['raw_target'].tolist() if observation['raw_target'] is not None else None,
-                   workspace_limited=observation['workspace_limited'], depth_source=observation['depth_source'],
-                   center_depth_m=observation['center_C_m'][2],
-                   receipt_age_ms=(self.clock() - observation['observation_at']) * 1000)
+        except ObservationError as exc:
+            self.stop(str(exc))
+            if key in ('t', 'g'):
+                self.key_result(key, False, str(exc))
+            self.log(dict(row, state='PAUSED', reason=str(exc)))
+            return True
+
+        row.update(
+            frame=observation['frame'],
+            T_B_P=observation['part'].tolist(),
+            target=observation['target'].tolist() if observation['target'] is not None else None,
+            depth_source=observation['depth_source'],
+            center_depth_m=observation['center_C_m'][2],
+            receipt_age_ms=(self.clock() - observation['observation_at']) * 1000.0,
+        )
         if observation['target'] is not None:
             dp, dr = pose_error(observation['target'], self.state.current)
-            raw_dp, _ = pose_error(observation['raw_target'], self.state.current)
-            row.update(position_error_xyz_mm=(dp * 1000).tolist(),
-                       position_error_mm=float(np.linalg.norm(dp) * 1000),
-                       raw_position_error_mm=float(np.linalg.norm(raw_dp) * 1000),
-                       raw_position_error_xyz_mm=(raw_dp * 1000).tolist(),
-                       workspace_loss_mm=float(np.linalg.norm(raw_dp-dp)*1000),
-                       orientation_error_deg=float(np.rad2deg(np.linalg.norm(dr))))
-        self.status['telemetry'] = {k: row[k] for k in ('frame', 'receipt_age_ms',
-            'position_error_mm', 'position_error_xyz_mm', 'orientation_error_deg',
-            'visible_box_fraction', 'boundary_pending', 'boundary_reason', 'boundary_frames',
-            'workspace_limited', 'workspace_loss_mm', 'raw_position_error_mm',
-            'depth_source', 'center_depth_m', 'rotation_filter_error_deg', 'target_hold', 'joint_governor') if k in row}
+            row.update(
+                position_error_xyz_mm=(dp * 1000.0).tolist(),
+                position_error_mm=float(np.linalg.norm(dp) * 1000.0),
+                orientation_error_deg=float(np.rad2deg(np.linalg.norm(dr))),
+            )
+        self.status['telemetry'] = {
+            k: row[k] for k in (
+                'frame', 'receipt_age_ms', 'position_error_mm', 'position_error_xyz_mm',
+                'orientation_error_deg', 'depth_source', 'center_depth_m', 'warnings',
+            ) if k in row
+        }
+
         if key == 't':
             try:
                 reference = self.state.teach()
                 self.status['reference'] = reference
                 self.log(dict(kind='reference', **reference))
                 self.key_result(key, True, 'REFERENCE_SET_PRESS_G')
-                print(f"Reference: camera to center {reference['camera_to_center_m']*100:.1f} cm; "
-                      f"TCP to center {reference['tcp_to_center_m']*100:.1f} cm. Press G to follow.", flush=True)
+                print(f"Reference set: camera->center {reference['camera_to_center_m']*100:.1f} cm; "
+                      f"TCP->center {reference['tcp_to_center_m']*100:.1f} cm. Press G to follow.", flush=True)
             except ObservationError as exc:
                 self.state.reason = str(exc)
                 self.key_result(key, False, str(exc))
+
         if key == 'g' and self.state.active:
             self.key_result(key, True, 'ALREADY_FOLLOWING')
         if key == 'g' and not self.state.active:
             try:
                 self.state.enable(self.clock())
-                self.auto_resume_boundary = False
+                self.waiting_relocalize = False
                 self.stop_needed = self.execute
                 self.key_result(key, True, 'FOLLOWING' if self.execute else 'DRY_RUN')
                 self.log(dict(row, state='ENABLED' if self.execute else 'DRY_RUN_ENABLED'))
-                return True  # first velocity on the next control tick, ramping from zero
+                return True
             except ObservationError as exc:
                 self.state.reason = str(exc)
                 self.key_result(key, False, str(exc))
-        if self.auto_resume_boundary and self.state.good_frames >= self.state.BOUNDARY_FRAMES:
-            self.auto_resume_boundary = False
+
+        if self.waiting_relocalize and not self.state.active:
+            self.waiting_relocalize = False
             try:
                 self.state.enable(self.clock())
-            except ObservationError as exc:
-                self.stop(str(exc))
-                self.log(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=False))
+                self.stop_needed = self.execute
+                self.log(dict(row, state='AUTO_RESUMED_AFTER_RELOCALIZE'))
+                print('Vision re-locked target. Auto-resuming follow.', flush=True)
                 return True
-            self.stop_needed = self.execute
-            self.log(dict(row, state='AUTO_RESUMED', T_P_G_des=self.state.offset.tolist()))
-            print('Boundary cleared for three fresh frames. Resuming with the taught reference.', flush=True)
-            return True
+            except ObservationError as exc:
+                self.state.reason = str(exc)
+
         if self.state.active:
             try:
-                decision_at = self.clock()
-                decision = self.state.step(decision_at)
+                decision = self.state.step(self.clock())
             except ObservationError as exc:
-                self.stop(str(exc), auto_resume=isinstance(exc, BoundaryObservationError) and key not in ('r', 't'))
-                self.log(dict(row, state='PAUSED', reason=str(exc), auto_resume_boundary=self.auto_resume_boundary))
+                self.stop(str(exc))
+                self.log(dict(row, state='PAUSED', reason=str(exc)))
                 return True
             run_state = 'FOLLOWING' if self.execute else 'DRY_RUN'
-            if observation['boundary_pending']:
-                run_state = 'BOUNDARY_BRAKING' if self.execute else 'DRY_RUN_BRAKING'
-            row.update(state=run_state,
-                       linear_m_s=decision.linear_m_s.tolist(), angular_deg_s=np.rad2deg(decision.angular_rad_s).tolist())
+            row.update(
+                state=run_state,
+                linear_m_s=decision.linear_m_s.tolist(),
+                angular_deg_s=np.rad2deg(decision.angular_rad_s).tolist(),
+            )
             self.log(row)
-            now = self.clock()
-            # Logging/feedback may have delayed the send. Never refresh the image
-            # timestamp or send a previously computed command after a long wait.
-            if (now - observation['observation_at'] >= self.state.limits.image_age_ms / 1000 or
-                    now - sample['request_s'] >= .1 or
-                    now - decision_at >= .05):
-                self.stop('DEADLINE_BEFORE_SEND')
-                return True
             if self.execute:
                 self.stop_needed = True
-                self.status['command_attempts'] += 1  # before RPC; timeout may mean applied
+                self.status['command_attempts'] += 1
                 self.io.send_decision(decision)
                 self.status['commands_returned'] += 1
         else:
             self.log(dict(row, state='READY_TO_TEACH' if self.state.offset is None else 'PAUSED',
-                          reason=self.state.reason, good_frames=self.state.good_frames,
-                          auto_resume_boundary=self.auto_resume_boundary))
+                          reason=self.state.reason))
         return True
 
     def key_result(self, key, accepted, reason):
-        result = dict(key=key.upper(), accepted=accepted, reason=reason,
-                      good_frames=self.state.good_frames, at_s=self.clock())
+        result = dict(key=key.upper(), accepted=accepted, reason=reason, at_s=self.clock())
         self.status['last_key_result'] = result
         self.log(dict(kind='key_result', **result))
-        print(f'{key.upper()} {"ACCEPTED" if accepted else "REJECTED"}: {reason} '
-              f'(valid frames: {self.state.good_frames}).', flush=True)
+        print(f'{key.upper()} {"ACCEPTED" if accepted else "REJECTED"}: {reason}', flush=True)
 
 
-def run(args, limits):
+def _print_startup_summary(cfg, limit_summary, execute):
+    eff = limit_summary['effective']
+    fw = limit_summary['robot_firmware_limits']
+    ov = limit_summary['software_overrides']
+    print('Startup checks complete. ' +
+          ('MOTION ENABLED BY G (--execute).' if execute else 'READ ONLY (omit --execute): no motion commands sent.'),
+          flush=True)
+    print(f'Mode: {cfg.control.follow_mode} | loop period: {cfg.robot.loop_period_s*1000:g} ms | '
+          f'gains: pos {cfg.control.position_gain:g}/s, rot {cfg.control.rotation_gain:g}/s | '
+          f'deadband: {cfg.control.position_deadband_m*1000:g} mm / {cfg.control.rotation_deadband_deg:g} deg',
+          flush=True)
+    if fw:
+        print(f'Robot firmware limits ({fw["source"]}): '
+              f'linear {fw["linear_m_s"]:g} m/s, angular {fw["angular_deg_s"]:g} deg/s', flush=True)
+    print(f'Software overrides: '
+          f'linear={ov["linear_speed_limit_m_s"]} m/s, angular={ov["angular_speed_limit_deg_s"]} deg/s, '
+          f'accel={ov["linear_accel_limit_m_s2"]} m/s^2 / {ov["angular_accel_limit_deg_s2"]} deg/s^2',
+          flush=True)
+    print(f'Effective twist limits: '
+          f'linear {eff["linear_speed_m_s"]:g} m/s ({eff["linear_speed_source"]}), '
+          f'angular {eff["angular_speed_deg_s"]:g} deg/s ({eff["angular_speed_source"]})',
+          flush=True)
+    for note in limit_summary['clamped_by_robot_firmware']:
+        print(f'NOTE: {note}', flush=True)
+    print('Use a SECOND terminal: ' + launcher_hint('pose', '--publish-pose'), flush=True)
+    print('Keys: T teach | G start/resume | P/SPACE pause | R wait for new pose run | Q/Esc exit', flush=True)
+
+
+def run(cfg, execute):
     out = output_directory(prefix='follow-demo')
     debug = ROOT / 'upstream/debug'
     existing = set(debug.glob('gen3-pose-*'))
     start_ns = time.monotonic_ns()
-    status = dict(robot_ip=args.ip, execute=args.execute, limits=asdict(limits),
-                  effective_velocity_limits=asdict(limits.velocity_limits()),
-                  joint_speed_reference_deg_s=limits.joint_speed_reference_deg_s(),
-                  hardware_validated=False, started_monotonic_ns=start_ns,
-                  limitations=['Nominal optical mount, not independently calibrated.',
-                               'Host receipt matching, not exposure synchronization.',
-                               'Depth-box support is not tracking confidence or occlusion detection.',
-                               'Translation radius is optional; no whole-arm collision/singularity planner.',
-                               'Software Stop cannot guarantee stopping after network/process failure.'])
-    mount_config = json.loads((Path(__file__).parent / 'config/nominal_mount.json').read_text())
+    status = dict(robot_ip=cfg.robot.ip, execute=execute, config=cfg.to_dict(),
+                  started_monotonic_ns=start_ns)
+    mount_config = json.loads((Path(__file__).parent / 'config/nominal_mount.json').read_text(encoding='utf-8'))
     status['mount_reference'] = mount_config
     print(f'Report: {out / "report.json"}', flush=True)
     save_json(out / 'report.json', status)
+
+    bounds_m, center_m = cfg.object.resolve_geometry(ROOT)
     try:
         with (out / 'events.jsonl').open('w', encoding='utf-8') as events:
             def log(row):
                 events.write(json.dumps(dict(row, logged_s=time.monotonic()), allow_nan=False) + '\n')
                 events.flush()
-            with local_connection(args.ip, status) as router:
-                io = DemoRobot(router, limits, log)
-                config = io.configuration()
-                save_json(out / 'configuration.json', config)
-                validate_demo_configuration(config, limits)
-                observe_demo_stationary(io, log)
-                tool = config['metadata']['tool_configuration']['tool_transform']
+
+            with local_connection(cfg.robot.ip, status) as router:
+                probe_io = TrialRobot(router, log, robot_cfg=cfg.robot)
+                robot_config = probe_io.configuration()
+                save_json(out / 'configuration.json', robot_config)
+                robot_limits = validate_configuration(robot_config)
+                control_limits, limit_summary = resolve_control_limits(cfg.control, robot_limits)
+                status['limit_resolution'] = limit_summary
+                status['effective_control_limits'] = asdict(control_limits)
+
+                io = DemoRobot(router, control_limits, robot_cfg=cfg.robot, audit=log)
+                tool = robot_config['metadata']['tool_configuration']['tool_transform']
                 mount = inverse(sdk_pose(tool, prefix='')) @ rigid(mount_config['T_E_C'])
-                state = FollowState(mount, start_ns, limits)
-                status['joint_governor_configuration'] = state.joint_governor.configuration()
-                session = FollowSession(io, state, args.execute, log, status)
+                state = FollowState(mount, start_ns, cfg, control_limits,
+                                    bounds_m=bounds_m, center_m=center_m)
+                session = FollowSession(io, state, execute, log, status)
                 try:
-                    session.initialize_stop()
-                    print('Startup checks complete. ' + ('REAL MOTION ENABLED BY G.' if args.execute else 'READ ONLY: no Stop or velocity RPCs.'), flush=True)
-                    timer = f'{limits.seconds:g} seconds per enable' if limits.seconds else 'no automatic session timer'
-                    behavior = ('POSITION FOLLOW: XYZ follows the part center; TCP orientation stays at the taught value.'
-                                if limits.follow_mode == 'position' else 'FULL POSE FOLLOW: fixed relative 6D pose.')
-                    print(behavior, flush=True)
-                    radius = (f'TCP radius {limits.radius_mm:g} mm' if limits.radius_mm > 0
-                              else 'TCP translation radius OFF')
-                    rotation = (f'orientation {limits.rotation_deg:g} deg from start' if limits.rotation_deg > 0
-                                else 'cumulative orientation limit OFF')
-                    print(f'Speed caps: {limits.speed_mm_s:g} mm/s, {limits.angular_deg_s:g} deg/s; '
-                          f'{radius}, {rotation}; '
-                          f'{timer}.', flush=True)
-                    print(f'Position gain: {limits.velocity_limits().position_gain:g}/s; '
-                          f'acceleration: {limits.velocity_limits().linear_accel_m_s2*1000:g} mm/s^2.', flush=True)
-                    print(f'Image age limit: {limits.image_age_ms:g} ms; stale input stops motion and requires G to resume.', flush=True)
-                    print('During following, a depth-supported distance or view boundary brakes motion. '
-                          'Three fresh valid frames resume it. P cancels automatic resume.', flush=True)
-                    print(f'Target hold: {limits.target_hold_mm:g} mm / {limits.target_hold_deg:g} deg; '
-                          'two fresh frames release the hold, continuous deadband speed. '
-                          f'Joint slowdown starts around {state.joint_governor.soft_speed:g} deg/s '
-                          'or while approaching a joint position boundary.', flush=True)
-                    if limits.follow_mode == 'position':
-                        print(f'Optical depth: RGB-D interior measurement when published. Workspace policy: {limits.workspace_policy}.', flush=True)
-                    else:
-                        print(f'Rotation: gain {limits.rotation_gain:g}/s, deadband {limits.rotation_deadband_deg:g} deg, '
-                              f'acceleration {limits.angular_accel_deg_s2:g} deg/s^2, filter {limits.rotation_filter_ms:g} ms. '
-                              'Depth: CAD_RGBD with the updated vision process; POSE means raw legacy input.', flush=True)
-                    print('Keep the fixed base/tool unchanged, clear the whole arm path, leave the gamepad untouched, '
-                          'and keep the independent physical stop accessible.', flush=True)
-                    print('Supervised demo: mounting geometry and image timing are approximate; '
-                          'depth screening does not prove tracking is correct.', flush=True)
-                    print('Use a SECOND project terminal: ' + launcher_hint('pose', '--publish-pose'), flush=True)
-                    print('Camera: SPACE, outline the part, Enter. After box fits: THIS terminal T teaches, G starts/resumes; '
-                          'P/SPACE pauses, R waits for a restarted camera while keeping the offset, Q/Esc exits. '
-                          'Close camera with Q separately.', flush=True)
+                    _print_startup_summary(cfg, limit_summary, execute)
                     pose_run = None
                     pose_reader = None
-                    discovery_at = print_at = 0.
+                    discovery_at = print_at = 0.0
                     previous = None
                     start_keyboard()
                     while True:
@@ -379,73 +286,52 @@ def run(args, limits):
                             existing = set(debug.glob('gen3-pose-*'))
                             pose_run = pose_reader = None
                             log(dict(kind='manual_tracking_reset', reference_preserved=state.offset is not None))
-                            print('Offset preserved. Close the old camera with Q, restart terminal B and select the part again. '
-                                  'Only G resumes; T explicitly replaces the offset.', flush=True)
-                        if pose_run is None and tick - discovery_at >= .5:
+                            print('Offset preserved. Restart terminal B and select the part again; press G to resume.',
+                                  flush=True)
+                        if pose_run is None and tick - discovery_at >= 0.5:
                             pose_run = find_new_run(debug, existing)
                             discovery_at = tick
                             if pose_run:
                                 snapshot = json.loads((pose_run / 'input/calibration_snapshot.json').read_text(encoding='utf-8'))
-                                validate_calibration(snapshot, config['metadata'], args.ip)
+                                validate_calibration(snapshot, robot_config['metadata'], cfg.robot.ip)
+                                run_meta = json.loads((pose_run / 'pose/run.json').read_text(encoding='utf-8'))
+                                if 'mesh' in run_meta and 'mesh_scale' in run_meta:
+                                    b, c = cfg.object.resolve_geometry(
+                                        ROOT, mesh_override=run_meta['mesh'], scale_override=run_meta['mesh_scale'])
+                                    state.set_object_geometry(b, c)
                                 status['pose_run'] = str(pose_run)
                                 pose_reader = LatestSnapshot(pose_run / 'pose/latest_pose.json')
-                                print(f'Pose input: {pose_run.name}', flush=True)
+                                print(f'Pose input attached: {pose_run.name}', flush=True)
                         packet = pose_reader.read if pose_reader else None
                         keep_going = session.tick(packet, key)
                         if pose_reader:
                             status['pose_channel'] = dict(read_failures=pose_reader.read_failures,
-                                                         last_error=pose_reader.last_error)
-                        status['last_state'] = dict(active=state.active, reason=state.reason,
-                                                    good_frames=state.good_frames,
-                                                    auto_resume_boundary=session.auto_resume_boundary)
+                                                          last_error=pose_reader.last_error)
+                        status['last_state'] = dict(active=state.active, reason=state.reason)
                         if not keep_going:
-                            status['outcome'] = 'user_or_pose_exit'
+                            status['outcome'] = 'user_exit'
                             break
-                        view = (state.active, state.reason, state.offset is not None, state.good_frames >= 3,
-                                session.auto_resume_boundary)
-                        if tick - print_at >= 1 or view != previous:
-                            label = ('FOLLOWING' if args.execute else 'DRY_RUN') if state.active else 'PAUSED'
-                            hint = ('T ready' if state.good_frames >= 3 else 'waiting for 3 valid frames') if state.offset is None else (state.enable_blocker() or 'G ready')
-                            telemetry = status.get('telemetry', {})
-                            if telemetry.get('boundary_pending'):
-                                label = 'BOUNDARY_BRAKING' if args.execute else 'DRY_RUN_BRAKING'
-                                hint = (f"{telemetry['boundary_reason']} | "
-                                        f"out-of-range frames {telemetry['boundary_frames']}/{state.BOUNDARY_FRAMES} | "
-                                        f"valid recovery frames {state.good_frames}/{state.BOUNDARY_FRAMES}")
-                            elif session.auto_resume_boundary:
-                                label = 'WAITING_FOR_BOUNDARY_RECOVERY'
-                                hint = f'auto-resume after three fresh valid frames ({state.good_frames}/3); P cancels'
-                            boundary = (f'WORKSPACE_LIMITED lost {telemetry.get("workspace_loss_mm", 0):.1f} mm'
-                                        if telemetry.get('workspace_limited') else
-                                        ('inside workspace' if limits.radius_mm > 0 else 'translation radius OFF'))
-                            age = (f'{telemetry["receipt_age_ms"]:.0f} ms'
-                                   if 'receipt_age_ms' in telemetry else 'unavailable')
-                            joints = status.get('joint_governor', {})
-                            joint_hint = (f'joint scale {joints.get("scale", 1):.2f} '
-                                          f'{joints.get("reason", "NORMAL")} | '
-                                          f'J{joints.get("nearest_joint", "?")} margin '
-                                          f'{joints.get("nearest_margin_deg", 0):.1f} deg')
-                            if joints and joints['nearest_margin_deg'] < 5:
-                                joint_hint += ' CLOSE TO LIMIT: pause and adjust arm posture'
-                            hold = telemetry.get('target_hold', {})
-                            hold_hint = f'hold XYZ {hold.get("position_held", False)} R {hold.get("rotation_held", False)}'
-                            print(f'{label} | {state.reason} | input {state.input_status} | {hint} | '
-                                  f'age {age} | '
-                                  f'error {telemetry.get("position_error_mm", 0):.1f} mm / '
-                                  f'{telemetry.get("orientation_error_deg", 0):.1f} deg | '
-                                  f'raw error {telemetry.get("raw_position_error_mm", 0):.1f} mm | '
-                                  f'rotation filter {telemetry.get("rotation_filter_error_deg", 0):.1f} deg | '
-                                  f'{hold_hint} | {joint_hint} | '
-                                  f'Z {telemetry.get("depth_source", "unavailable")} {telemetry.get("center_depth_m", 0)*100:.1f} cm | {boundary} | '
-                                  f'commands {status["commands_returned"]}', flush=True)
+                        view = (state.active, state.reason, state.offset is not None, session.waiting_relocalize)
+                        if tick - print_at >= 1.0 or view != previous:
+                            if session.waiting_relocalize:
+                                label = 'WAITING_RELOCALIZE'
+                                hint = 'auto-resume on vision re-lock (P cancels)'
+                            else:
+                                label = ('FOLLOWING' if execute else 'DRY_RUN') if state.active else 'PAUSED'
+                                hint = 'T ready' if state.offset is None else (state.enable_blocker() or 'G ready')
+                            t = status.get('telemetry', {})
+                            age = f'{t["receipt_age_ms"]:.0f} ms' if 'receipt_age_ms' in t else 'n/a'
+                            warn_txt = f' | warnings {len(t["warnings"])}' if t.get('warnings') else ''
+                            print(f'{label} | {state.reason} | {hint} | age {age} | '
+                                  f'err {t.get("position_error_mm", 0):.1f} mm / {t.get("orientation_error_deg", 0):.1f} deg | '
+                                  f'Z {t.get("depth_source", "n/a")} {t.get("center_depth_m", 0)*100:.1f} cm | '
+                                  f'cmds {status["commands_returned"]}{warn_txt}', flush=True)
                             previous, print_at = view, tick
-                        time.sleep(max(0, .05 - (time.monotonic() - tick)))
+                        time.sleep(max(0.0, cfg.robot.loop_period_s - (time.monotonic() - tick)))
                 except BaseException as exc:
                     status['control_exit_reason'] = safe_error(exc)
                     raise
                 finally:
-                    # Runs while the authenticated transport is still open, and
-                    # even if feedback, publication, logging or SendTwist failed.
                     session.stop('SESSION_EXIT')
     except KeyboardInterrupt:
         status['outcome'] = 'user_interrupt'
@@ -459,61 +345,99 @@ def run(args, limits):
     return 1 if 'error' in status else 0
 
 
+def build_config_from_args(args):
+    cfg = load_config(args.config)
+    robot = cfg.robot
+    control = cfg.control
+    obs = cfg.observation
+
+    if args.ip is not None:
+        robot = replace(robot, ip=args.ip)
+    if args.loop_period_s is not None:
+        robot = replace(robot, loop_period_s=args.loop_period_s)
+
+    ctrl_updates = {}
+    if args.follow_mode is not None:
+        ctrl_updates['follow_mode'] = args.follow_mode
+    if args.position_gain is not None:
+        ctrl_updates['position_gain'] = args.position_gain
+    if args.rotation_gain is not None:
+        ctrl_updates['rotation_gain'] = args.rotation_gain
+    if args.position_deadband_mm is not None:
+        ctrl_updates['position_deadband_m'] = args.position_deadband_mm / 1000.0
+    if args.rotation_deadband_deg is not None:
+        ctrl_updates['rotation_deadband_deg'] = args.rotation_deadband_deg
+    if args.speed_mm_s is not None:
+        ctrl_updates['linear_speed_limit_m_s'] = args.speed_mm_s / 1000.0
+    if args.angular_deg_s is not None:
+        ctrl_updates['angular_speed_limit_deg_s'] = args.angular_deg_s
+    if args.accel_mm_s2 is not None:
+        ctrl_updates['linear_accel_limit_m_s2'] = args.accel_mm_s2 / 1000.0
+    if args.angular_accel_deg_s2 is not None:
+        ctrl_updates['angular_accel_limit_deg_s2'] = args.angular_accel_deg_s2
+    if args.image_age_ms is not None:
+        ctrl_updates['observation_timeout_s'] = args.image_age_ms / 1000.0
+    if getattr(args, 'no_auto_resume', False):
+        ctrl_updates['auto_resume_on_relocalize'] = False
+    if ctrl_updates:
+        control = replace(control, **ctrl_updates)
+
+    if args.no_depth_correction:
+        obs = replace(obs, use_depth_correction=False)
+
+    return FollowConfig(robot=robot, object=cfg.object, control=control, observation=obs)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--ip', type=robot_address, default='192.168.1.10')
-    parser.add_argument('--execute', action='store_true', help='Allow initial Stop check and motion after local T/G keys')
-    parser.add_argument('--check', action='store_true', help='Offline imports and installed SDK message check only')
-    parser.add_argument('--simulate', action='store_true', help='Offline integrated RGB-D publication, following and pause/resume simulation; no robot connection')
-    parser.add_argument('--follow-mode', choices=('position', 'pose'), default='position',
-                        help='position (default): follow XYZ, hold taught TCP attitude; pose: filtered relative 6D follow')
+    parser.add_argument('--config', type=Path, default=None,
+                        help=f'JSON config path (default: {DEFAULT_CONFIG_PATH})')
+    parser.add_argument('--ip', type=robot_address, default=None)
+    parser.add_argument('--execute', action='store_true', help='Enable real motion commands after T and G')
+    parser.add_argument('--check', action='store_true', help='Offline imports, config, and Kortex message check only')
+    parser.add_argument('--simulate', action='store_true', help='Offline closed-loop simulation; no robot connection')
+    parser.add_argument('--follow-mode', choices=('position', 'pose'), default=None)
+    parser.add_argument('--loop-period-s', type=float, default=None, help='Control loop period in seconds')
     parser.add_argument('--speed-mm-s', type=float, default=None,
-                        help='Linear speed cap, 1..150 mm/s; default 100 in both modes')
+                        help='Optional software linear speed cap in mm/s (omit to use robot firmware soft_limits)')
+    parser.add_argument('--angular-deg-s', type=float, default=None,
+                        help='Optional software angular speed cap in deg/s (omit to use robot firmware soft_limits)')
     parser.add_argument('--accel-mm-s2', type=float, default=None,
-                        help='Linear acceleration, 10..600 mm/s^2; default 300')
-    parser.add_argument('--position-gain', type=float, default=None,
-                        help='Position P gain, 0.1..6 per second; default 3')
-    parser.add_argument('--workspace-policy', choices=('limit', 'stop'), default='limit',
-                        help='position mode: limit target inside workspace (default), or pause on out-of-range target')
-    parser.add_argument('--angular-deg-s', type=float, default=None, help='Angular speed cap .2..20 deg/s; default 10 for pose, 2 for position')
-    parser.add_argument('--rotation-gain', type=float, default=None, help='Angular P gain .1..6/s; default 2 for pose, .5 for position')
-    parser.add_argument('--angular-accel-deg-s2', type=float, default=None, help='Angular acceleration 1..90 deg/s^2; default 30 for pose, 5 for position')
-    parser.add_argument('--rotation-deadband-deg', type=float, default=None, help='Angular deadband 0..5 deg; default 1 for pose, 2 for position')
-    parser.add_argument('--rotation-filter-ms', type=float, default=80., help='Pose rotation filter 0..500 ms; default 80 plus a three-frame medoid; 0 bypasses both')
-    parser.add_argument('--target-hold-mm', type=float, default=3., help='Object position stationary hold release band 0..10 mm; default 3, 0 bypasses')
-    parser.add_argument('--target-hold-deg', type=float, default=1.2, help='Object rotation stationary hold release band 0..5 deg; default 1.2, 0 bypasses')
-    parser.add_argument('--radius-mm', type=float, default=0.,
-                        help='Optional start-relative translation radius: 0 disables it (default in both modes); otherwise 10..300 mm')
-    parser.add_argument('--rotation-deg', type=float, default=None, help='Optional cumulative orientation limit 0..180 deg; 0 disables (pose default); position default 12')
-    parser.add_argument('--seconds', type=float, default=0.,
-                        help='Optional pause timer per G enable, in seconds; default 0 runs until pause, exit or a stop condition')
-    parser.add_argument('--image-age-ms', type=float, default=400.,
-                        help='Maximum original image receipt age, 100..500 ms; default 400 for the measured low-speed demo')
+                        help='Optional software linear acceleration cap in mm/s^2 (omit for no software cap)')
+    parser.add_argument('--angular-accel-deg-s2', type=float, default=None,
+                        help='Optional software angular acceleration cap in deg/s^2 (omit for no software cap)')
+    parser.add_argument('--position-gain', type=float, default=None, help='Position P gain (1/s)')
+    parser.add_argument('--rotation-gain', type=float, default=None, help='Rotation P gain (1/s)')
+    parser.add_argument('--position-deadband-mm', type=float, default=None, help='Position deadband (mm)')
+    parser.add_argument('--rotation-deadband-deg', type=float, default=None, help='Rotation deadband (deg)')
+    parser.add_argument('--image-age-ms', type=float, default=None, help='Max image age timeout (ms)')
+    parser.add_argument('--no-depth-correction', action='store_true', help='Use raw FoundationPose T_C_O without depth patch correction')
+    parser.add_argument('--no-auto-resume', action='store_true', help='Require manual G after vision re-localizes a lost target')
     args = parser.parse_args()
-    if args.speed_mm_s is None:
-        args.speed_mm_s = 100.
+
     try:
-        limits = DemoLimits(args.speed_mm_s, args.angular_deg_s, args.radius_mm, args.rotation_deg,
-                            args.seconds, args.image_age_ms, args.follow_mode, args.workspace_policy,
-                            args.position_gain, args.accel_mm_s2,
-                            args.rotation_gain, args.angular_accel_deg_s2,
-                            args.rotation_deadband_deg, args.rotation_filter_ms,
-                            args.target_hold_mm, args.target_hold_deg)
-    except ValueError as exc:
+        cfg = build_config_from_args(args)
+    except (ValueError, FileNotFoundError) as exc:
         parser.error(str(exc))
+
     if args.simulate:
         if args.execute:
             parser.error('--simulate cannot be combined with --execute')
         from follow_offline import simulate
-        return simulate(limits=limits)
+        return simulate(config=cfg)
+
     if args.check:
-        from follow_core import PreviewDecision
-        command = kortex_preview_message(PreviewDecision(np.zeros(3), np.array([0., 0., limits.velocity_limits().angular_speed_rad_s / 2]), False, 'check'), limits.velocity_limits())
+        limits, _ = resolve_control_limits(cfg.control, robot_limits=None)
+        command = kortex_twist_message(
+            VelocityDecision(np.zeros(3), np.array([0., 0., np.deg2rad(5.0)]), False, 'check'),
+            limits,
+        )
         assert command.twist.angular_z > 0 and hasattr(DemoRobot, 'send_decision')
-        print(f'{limits.follow_mode} demo imports, limits and Kortex message OK. No robot connection opened.')
+        print(f'{cfg.control.follow_mode} follow imports, config and Kortex message OK. No robot connection opened.')
         return 0
+
     require_interactive(parser, 'T/G/P/Q')
-    return run(args, limits)
+    return run(cfg, args.execute)
 
 
 if __name__ == '__main__':

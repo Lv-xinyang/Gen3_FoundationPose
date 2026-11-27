@@ -32,8 +32,24 @@ ROOT = Path(__file__).resolve().parent
 CONTROL_PY = ROOT / '.venv-control' / 'bin' / 'python'
 POSE_PY = ROOT / '.venv' / 'bin' / 'python'
 GEN3 = ROOT / 'gen3'
-STL = ROOT / 'SR300_step_target_M4.stl'
+DEFAULT_CONFIG = GEN3 / 'config' / 'follow_config.json'
 MIRROR = os.environ.get('FOUNDATIONPOSE_PIP_MIRROR', 'https://mirrors.aliyun.com/pypi/simple')
+
+
+def _default_object_args(extra_args):
+    """Read default mesh/scale/color from follow_config.json unless overridden on CLI."""
+    cfg = json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8')).get('object', {}) if DEFAULT_CONFIG.is_file() else {}
+    flags = set(extra_args)
+    result = []
+    if '--mesh' not in flags:
+        mesh_rel = cfg.get('mesh', 'SR300_step_target_M4.stl')
+        mesh_path = Path(mesh_rel) if Path(mesh_rel).is_absolute() else (ROOT / mesh_rel)
+        result += ['--mesh', str(mesh_path)]
+    if '--mesh-scale' not in flags:
+        result += ['--mesh-scale', str(cfg.get('mesh_scale', 0.001))]
+    if '--mesh-color' not in flags and cfg.get('mesh_color'):
+        result += ['--mesh-color'] + [str(c) for c in cfg['mesh_color']]
+    return result
 
 CONTROL_MODES = {'read-state': 'read_state.py', 'rgbd': 'rgbd.py', 'camera': 'camera.py',
                  'depth': 'depth.py', 'preview': 'follow_preview.py',
@@ -212,9 +228,9 @@ def pose(arguments):
         print('Initialisation: keep the robot and object still. SPACE freezes the preview; '
               'click the object outline and press Enter.', flush=True)
 
-        inference = ['--device', 'cuda', '--source', 'stream', '--stream-url', url,
-                     '--mesh', str(STL), '--mesh-scale', '0.001', '--mesh-color', '255', '255', '255',
-                     '--max-frames', '0', '--output', str(pose_dir)]
+        inference = (['--device', 'cuda', '--source', 'stream', '--stream-url', url]
+                     + _default_object_args(arguments)
+                     + ['--max-frames', '0', '--output', str(pose_dir)])
         if os.environ.get('DISPLAY'):
             inference += ['--display', '--preview']
         else:

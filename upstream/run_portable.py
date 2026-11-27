@@ -263,6 +263,13 @@ def main():
     parser.add_argument('--max-frames', type=int, default=3, help='0 runs all frames; default is a short validation.')
     parser.add_argument('--est-iters', type=int, default=5)
     parser.add_argument('--track-iters', type=int, default=2)
+    parser.add_argument('--reloc-iters', type=int, default=3, help='Refiner iterations during global automatic re-localization.')
+    parser.add_argument('--detector', choices=['auto', 'yolo', 'none'], default='auto',
+                        help='2D object detector for automatic re-localization: auto (built-in RGB-D appearance), yolo (ultralytics), or none.')
+    parser.add_argument('--detector-model', type=Path, default=None, help='Model weights path (.pt) when --detector yolo.')
+    parser.add_argument('--detector-prompt', default=None, help='Optional text class prompt for open-vocabulary YOLO/YOLOE models.')
+    parser.add_argument('--lost-frames', type=int, default=4, help='Consecutive bad frames before entering LOST state.')
+    parser.add_argument('--depth-tolerance-m', type=float, default=0.03, help='CAD surface-to-depth consistency tolerance in metres.')
     parser.add_argument('--output', type=Path, help='Must not already exist.')
     parser.add_argument('--display', action='store_true')
     parser.add_argument('--preview', action='store_true', help='Show live RGB/depth first; SPACE freezes a frame for mask selection.')
@@ -282,8 +289,10 @@ def main():
         parser.error('Depth limits must be finite and satisfy 0 <= min-depth < max-depth.')
     if not np.isfinite(args.target_fps) or not np.isfinite(args.capture_fps) or args.target_fps <= 0 or args.capture_fps < 0:
         parser.error('Target FPS must be positive and replay FPS nonnegative; both must be finite.')
-    if min(args.batch_size, args.render_batch_size) < 1 or min(args.est_iters, args.track_iters) < 1 or args.max_frames < 0 or not np.isfinite(args.mesh_scale) or args.mesh_scale <= 0:
-        parser.error('Batch size, iteration counts and mesh scale must be positive; max-frames must be nonnegative.')
+    if min(args.batch_size, args.render_batch_size) < 1 or min(args.est_iters, args.track_iters, args.reloc_iters, args.lost_frames) < 1 or args.max_frames < 0 or not np.isfinite(args.mesh_scale) or args.mesh_scale <= 0 or not np.isfinite(args.depth_tolerance_m) or args.depth_tolerance_m <= 0:
+        parser.error('Batch size, iteration counts, lost-frames, depth tolerance and mesh scale must be positive; max-frames must be nonnegative.')
+    if args.detector == 'yolo' and args.detector_model is None:
+        parser.error('--detector yolo requires --detector-model <weights.pt>.')
     if args.source in ('realsense', 'stream') and args.mesh is None:
         parser.error('--mesh is required for RealSense; use the model of the physical object you will track.')
     if args.preview and (not args.display or args.source == 'demo'):

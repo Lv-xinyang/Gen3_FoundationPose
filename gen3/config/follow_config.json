@@ -1,0 +1,40 @@
+{
+  "_comment": "Unified configuration for Gen3 follow tools. null means do not apply a software override (for speed limits, follow the robot firmware soft_limits directly).",
+  "robot": {
+    "ip": "192.168.1.10",
+    "loop_period_s": 0.05,
+    "read_timeout_ms": 2000,
+    "feedback_timeout_ms": 800,
+    "motion_timeout_ms": 200
+  },
+  "object": {
+    "mesh": "SR300_step_target_M4.stl",
+    "mesh_scale": 0.001,
+    "mesh_color": [255, 255, 255],
+    "bounds_m": null,
+    "center_m": null
+  },
+  "control": {
+    "follow_mode": "pose",
+    "position_gain": 3.0,
+    "rotation_gain": 2.0,
+    "position_deadband_m": 0.0,
+    "rotation_deadband_deg": 0.0,
+    "linear_speed_limit_m_s": null,
+    "angular_speed_limit_deg_s": null,
+    "linear_accel_limit_m_s2": null,
+    "angular_accel_limit_deg_s2": null,
+    "observation_timeout_s": 0.5,
+    "feedback_timeout_s": 0.2,
+    "max_step_s": 0.2,
+    "continuous_deadband": true,
+    "auto_resume_on_relocalize": true
+  },
+  "observation": {
+    "max_rgbd_skew_ms": 50.0,
+    "depth_range_m": null,
+    "min_visible_box_fraction": null,
+    "use_depth_correction": true,
+    "min_depth_support_samples": null
+  }
+}

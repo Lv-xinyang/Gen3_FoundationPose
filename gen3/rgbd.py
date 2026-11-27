@@ -391,7 +391,7 @@ def main():
     if not 0 <= args.port <= 65535 or not 0 <= args.seconds <= 86400:
         parser.error('Invalid port or duration.')
     if (not np.isfinite([args.near, args.far, args.max_skew_ms, args.max_age_ms]).all()
-            or not 0 <= args.near < args.far or not 0 < args.max_skew_ms <= args.max_age_ms <= 2000):
+            or not 0 <= args.near < args.far or not 0 < args.max_skew_ms <= args.max_age_ms):
         parser.error('Invalid preview range or freshness limits.')
     return run(args)
 
