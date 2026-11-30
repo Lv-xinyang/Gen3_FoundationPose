@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""Linux entry point for the Gen3 + FoundationPose demo (mirrors run_gen3.ps1).
+"""DGX Spark Linux entry point for Kinova Gen3 + FoundationPose 6D following.
 
-Two isolated environments are used, because the control stack (Kortex SDK,
-GStreamer bindings, OpenCV) and the CUDA inference stack (PyTorch,
-nvdiffrast) have different requirements:
+Two isolated environments are used because the control stack (Kortex SDK,
+GStreamer bindings, OpenCV) and the CUDA inference stack (PyTorch, nvdiffrast)
+have different requirements:
 
     .venv-control/bin/python   control, camera and preview processes
     .venv/bin/python           FoundationPose inference on the GPU
 
 Usage: python3 run_linux.py <mode> [arguments...]
 
-No mode sends robot motion without --execute, exactly as on Windows.
-
-demo1 baseline (verified 2026-11-26):
-- ``pose`` requires a usable DISPLAY because object selection always opens a cv2
-  window; it writes ``input.log`` and ``pose.log`` into the run folder so a camera
-  or inference failure can be read afterwards.
-- Start terminal A (follow-demo) first and terminal B (pose) second; only one A
-  may run at a time because the robot accepts a single Kortex control session.
+No mode sends robot motion without --execute.
 """
 import json
 import os
@@ -51,27 +44,37 @@ def _default_object_args(extra_args):
         result += ['--mesh-color'] + [str(c) for c in cfg['mesh_color']]
     return result
 
-CONTROL_MODES = {'read-state': 'read_state.py', 'rgbd': 'rgbd.py', 'camera': 'camera.py',
-                 'depth': 'depth.py', 'preview': 'follow_preview.py',
-                 'follow-demo': 'follow_demo.py', 'motion-test': 'motion_test.py'}
+CONTROL_MODES = {
+    'read-state': 'read_state.py',
+    'rgbd': 'rgbd.py',
+    'camera': 'camera.py',
+    'depth': 'depth.py',
+    'preview': 'follow_preview.py',
+    'follow': 'follower.py',
+    'follow-demo': 'follower.py',
+    'motion-test': 'motion_test.py',
+}
 
-HELP = """Gen3 + FoundationPose demo (Linux / DGX Spark)
-  check                            Offline checks: GStreamer depth, demo and preview imports
+HELP = """Kinova Gen3 + FoundationPose (Linux / DGX Spark)
+  check                            Offline checks: GStreamer depth, follower, preview and GPU
   gpu-check                        Offline CUDA check: rasterizer, depth filter, refiner, scorer
   test                             Offline Gen3 regression suite
   read-state                       Read device status and camera calibration
-  rgbd                             RGB-D input preview (RRTP colour + depth)
+  rgbd                             RGB-D input preview (RTSP colour + depth)
   camera                           Colour RTSP preview only
   depth                            Depth RTSP preview only
   preview                          Read-only target preview: T reference, R reset, Q exit
-  follow-demo [--follow-mode pose] Terminal A: teach T, enable G, pause P, quit Q
+  follow [--execute]               Terminal A: 7-DOF follower (alias: follow-demo)
   motion-test                      Supervised single-axis trial (read only unless --execute)
-  pose [--publish-pose]            Terminal B: RGB-D server plus pose publication
-  demo [args]                      Run FoundationPose directly with the pose environment
+  pose [--publish-pose]            Terminal B: RGB-D server + zero-shot CAD auto-start vision
+                                   Optional: --detector sam [--detector-model FastSAM-s.pt] --descriptor dinov2
+                                             --detector yolo --detector-model <weights.pt> | --manual-init
+  demo [args]                      Run FoundationPose directly with the vision environment
   setup-control                    Create .venv-control and install Kortex/camera deps
   setup-camera / setup-follow      Install those control dependencies only
   setup-depth                      Verify GStreamer; prints the apt packages when missing
-See docs/handoff/RUNBOOK.md, NETWORK.md and DGX_SPARK.md.
+  setup-sam                        Install ultralytics into .venv for FastSAM / SAM2 / YOLO-Seg detectors
+See docs/RUNBOOK.md and docs/ARCHITECTURE.md.
 No command without --execute enables robot motion. Run read-state before pose.
 """
 
@@ -96,8 +99,8 @@ def pose_environment():
     environment['MPLBACKEND'] = 'Agg'
     environment['PYTHONUNBUFFERED'] = '1'
     environment.setdefault('FOUNDATIONPOSE_DEVICE', 'cuda')
-    environment.setdefault('FOUNDATIONPOSE_BATCH_SIZE', '8')
-    environment.setdefault('FOUNDATIONPOSE_RENDER_BATCH_SIZE', '32')
+    environment.setdefault('FOUNDATIONPOSE_BATCH_SIZE', '64')
+    environment.setdefault('FOUNDATIONPOSE_RENDER_BATCH_SIZE', '128')
     return environment
 
 
@@ -173,7 +176,7 @@ def check_offline():
     pose = require(POSE_PY, 'bash upstream/setup_spark.sh')
     results = []
     results.append(('depth', run(control, GEN3 / 'depth.py', ['--check'])))
-    results.append(('follow-demo', run(control, GEN3 / 'follow_demo.py', ['--check'])))
+    results.append(('follower', run(control, GEN3 / 'follower.py', ['--check'])))
     results.append(('follow-preview', run(control, GEN3 / 'follow_preview.py', ['--check'])))
     results.append(('gpu', run(pose, ROOT / 'upstream' / 'check_gpu.py',
                                ['--device', 'cuda', '--smoke-test'], pose_environment())))
@@ -225,19 +228,45 @@ def pose(arguments):
                 time.sleep(0.2)
         url = ready['url']
         print(f'RGB-D input ready: {url}', flush=True)
-        print('Initialisation: keep the robot and object still. SPACE freezes the preview; '
-              'click the object outline and press Enter.', flush=True)
 
+        arg_list = list(arguments)
+        flags = set(arg_list)
+        manual_requested = '--manual-init' in flags
+        if '--detector' in arg_list:
+            idx = arg_list.index('--detector')
+            det_mode = arg_list[idx + 1] if idx + 1 < len(arg_list) else 'cad'
+        else:
+            det_mode = 'cad'
+        needs_manual_window = manual_requested or det_mode in ('auto', 'none')
+
+        if needs_manual_window:
+            print('Initialisation (manual): keep the robot and object still. SPACE freezes the preview; '
+                  'click the object outline and press Enter.', flush=True)
+        else:
+            print(f'Initialisation (zero-shot auto cold-start, detector={det_mode}): '
+                  'place the CAD target anywhere in view to lock automatically (press M anytime for manual select).',
+                  flush=True)
+
+        batch_args = []
+        if '--batch-size' not in flags:
+            batch_args += ['--batch-size', '64']
+        if '--render-batch-size' not in flags:
+            batch_args += ['--render-batch-size', '128']
         inference = (['--device', 'cuda', '--source', 'stream', '--stream-url', url]
-                     + _default_object_args(arguments)
+                     + _default_object_args(arg_list)
+                     + batch_args
                      + ['--max-frames', '0', '--output', str(pose_dir)])
         if os.environ.get('DISPLAY'):
-            inference += ['--display', '--preview']
+            inference += ['--display']
+            if needs_manual_window and '--preview' not in flags:
+                inference += ['--preview']
+        elif needs_manual_window:
+            print('DISPLAY is unset: manual selection needs DISPLAY/X forwarding, '
+                  'or remove --manual-init to use headless zero-shot CAD cold-start.', flush=True)
         else:
-            print('DISPLAY is unset: running headless (no preview window). '
-                  'Set DISPLAY or use X forwarding to select the object interactively.', flush=True)
-        return run_teeing(pose_python, ROOT / 'upstream' / 'run_portable.py',
-                          inference + list(arguments), pose_environment(), run_dir / 'pose.log')
+            print('DISPLAY is unset: running headless with zero-shot CAD auto cold-start.', flush=True)
+        return run_teeing(pose_python, ROOT / 'upstream' / 'run_vision.py',
+                          inference + arg_list, pose_environment(), run_dir / 'pose.log')
     finally:
         if server.poll() is None:
             if ready and url:
@@ -270,6 +299,13 @@ def main(argv):
         return pip_install(['-r', str(GEN3 / 'requirements-follow.txt')])
     if mode == 'setup-depth':
         return setup_depth()
+    if mode == 'setup-sam':
+        pose_python = require(POSE_PY, 'bash upstream/setup_spark.sh')
+        command = [str(pose_python), '-m', 'pip', 'install', '--no-input',
+                   '-i', MIRROR, '--trusted-host', MIRROR.split('//')[-1].split('/')[0],
+                   'ultralytics'] + arguments
+        print('+ ' + ' '.join(command), flush=True)
+        return subprocess.call(command, cwd=str(ROOT))
     if mode == 'check':
         return check_offline()
     if mode == 'gpu-check':
@@ -285,7 +321,7 @@ def main(argv):
         return pose(arguments)
     if mode == 'demo':
         return run(require(POSE_PY, 'bash upstream/setup_spark.sh'),
-                   ROOT / 'upstream' / 'run_portable.py',
+                   ROOT / 'upstream' / 'run_vision.py',
                    ['--device', 'cuda'] + arguments, pose_environment())
     if mode in CONTROL_MODES:
         return run(require(CONTROL_PY, 'python3 run_linux.py setup-control'),

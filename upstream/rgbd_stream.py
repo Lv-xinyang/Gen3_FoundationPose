@@ -58,26 +58,39 @@ class StreamUnavailableError(RuntimeError):
     """Local capture transport failed; the robot consumes no replacement pose."""
 
 
-def stream_frames(url, *, timeout=2., attempts=3):
-    if not math.isfinite(timeout) or timeout <= 0 or type(attempts) is not int or attempts < 1:
-        raise ValueError('Stream timeout and attempt count must be positive.')
+def stream_frames(url, *, timeout=2., attempts=None, reconnect_timeout_s=10.0,
+                  sleep=time.sleep, clock=time.monotonic):
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Stream timeout must be positive.')
+    if attempts is not None and (type(attempts) is not int or attempts < 1):
+        raise ValueError('Stream attempt count must be a positive integer.')
+    if not math.isfinite(reconnect_timeout_s) or reconnect_timeout_s < 0:
+        raise ValueError('reconnect_timeout_s must be finite and nonnegative.')
     parsed = urlparse(url)
     if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
         raise ValueError('The camera stream must use HTTP on this computer (loopback).')
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError('Camera stream URL must not contain credentials, query or fragment.')
     # HTTPConnection bypasses proxy settings and reuses the same loopback TCP
-    # connection. urllib.request opened a new connection for every RGB-D frame.
+    # connection. Bounded exponential backoff rides out transient RTSP reconnects
+    # without crashing the vision process or publishing stale frames.
     endpoint = parsed.path.rstrip('/') + '/frame?after='
     connection = HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
     after = '-1'
+    last_session = None
     try:
         while True:
-            for attempt in range(1, attempts + 1):
+            attempt = 0
+            first_error_s = None
+            backoff = 0.05
+            while True:
+                attempt += 1
                 try:
                     connection.request('GET', endpoint + after)
                     response = connection.getresponse()
                     if response.status == 503:
+                        response.read()
+                        response.close()
                         raise ConnectionError('Camera server has no fresh RGB-D frame (HTTP 503).')
                     if response.status != 200:
                         raise ValueError(f'Camera server returned HTTP {response.status}.')
@@ -91,20 +104,33 @@ def stream_frames(url, *, timeout=2., attempts=3):
                     break
                 except (OSError, HTTPException) as exc:
                     connection.close()
-                    if attempt == attempts:
+                    now = clock()
+                    if first_error_s is None:
+                        first_error_s = now
+                    exhausted = (
+                        (attempts is not None and attempt >= attempts)
+                        or (attempts is None and (now - first_error_s) >= reconnect_timeout_s)
+                    )
+                    if exhausted:
                         raise StreamUnavailableError(
                             f'Local RGB-D service {parsed.hostname}:{parsed.port or 80} unavailable '
-                            f'after {attempts} attempts; last frame={after}; '
-                            f'cause={type(exc).__name__}. Check input.stdout.log / input.stderr.log.') from exc
-                    logging.warning('Local RGB-D transport interrupted (%s); reconnect %d/%d; '
-                                    'no replacement frame is published.', type(exc).__name__, attempt, attempts - 1)
-                    time.sleep(.05)
+                            f'after {attempt} attempts ({now - first_error_s:.1f}s); last frame={after}; '
+                            f'cause={type(exc).__name__}. Check input.log.') from exc
+                    logging.warning('Local RGB-D transport interrupted (%s); retry #%d (backoff %.2fs); '
+                                    'no replacement frame is published.', type(exc).__name__, attempt, backoff)
+                    sleep(backoff)
+                    backoff = min(0.5, backoff * 1.8)
             frame = decode_frame(packet)
             if not frame[0].isdigit():
                 raise ValueError('Stream frame IDs must be nonnegative integers.')
-            if int(frame[0]) <= int(after):
+            meta = getattr(frame[0], 'source_metadata', None)
+            cur_session = meta.get('source_session') if isinstance(meta, dict) else None
+            session_changed = last_session is not None and cur_session is not None and cur_session != last_session
+            if not session_changed and int(frame[0]) <= int(after):
                 raise RuntimeError('Camera stream frame IDs stopped advancing.')
             after = frame[0]
+            if cur_session is not None:
+                last_session = cur_session
             yield frame
     finally:
         connection.close()

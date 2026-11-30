@@ -23,8 +23,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.control.follow_mode, 'pose')
         self.assertIsNone(cfg.control.linear_speed_limit_m_s)
         self.assertIsNone(cfg.control.angular_speed_limit_deg_s)
-        self.assertIsNone(cfg.control.linear_accel_limit_m_s2)
-        self.assertIsNone(cfg.control.angular_accel_limit_deg_s2)
+        self.assertIsNone(cfg.control.joint_speed_limit_deg_s)
+        self.assertIsNotNone(cfg.control.linear_accel_limit_m_s2)
+        self.assertIsNotNone(cfg.control.filter_min_cutoff_pos_hz)
+        self.assertEqual(cfg.control.feedforward_gain, 0.0)
         self.assertIsNone(cfg.observation.depth_range_m)
         self.assertIsNone(cfg.observation.min_visible_box_fraction)
 
@@ -105,8 +107,7 @@ class ConfigTests(unittest.TestCase):
         limits, summary = resolve_control_limits(ControlConfig(), fw)
         self.assertAlmostEqual(limits.linear_speed_m_s, 0.5)
         self.assertAlmostEqual(limits.angular_speed_rad_s, math.radians(60.0))
-        self.assertIsNone(limits.linear_accel_m_s2)
-        self.assertIsNone(limits.angular_accel_rad_s2)
+        self.assertAlmostEqual(limits.linear_accel_m_s2, 0.6)
         self.assertEqual(summary['clamped_by_robot_firmware'], [])
 
         # Lower explicit software override: honored

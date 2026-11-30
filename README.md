@@ -1,49 +1,73 @@
-# KortexFollower
+# Kinova Gen3 + FoundationPose 6D 跟随控制（DGX Spark / Linux）
 
-KINOVA Gen3 7DOF 机械臂的零部件 6D 位姿跟随方案，基于 FoundationPose 定位与 Gen3 自带视觉模块，不限定计算平台。
+基于 **FoundationPose**（6D 物体位姿估计）与 **Kinova Gen3 7-DOF 眼在手上（Eye-in-Hand）视觉机械臂** 的实时跟随系统，面向 **NVIDIA DGX Spark（GB10 / Linux aarch64）** 设计。
 
-本分支提供 Windows + NVIDIA CUDA 下的视觉定位和机械臂跟随源码。视觉进程使用 FoundationPose 发布位姿，控制进程通过 Kortex 接收反馈并发送末端速度指令。支持固定末端朝向的 XYZ 跟随，以及保持示教相对位姿的六维跟随。
+## 核心能力
 
-## 安装与运行
+- **零训练任意位置冷启动与自动重定位**：支持无人工选框冷启动（`--detector cad` 零额外依赖 / `--detector sam` FastSAM+SAM2 + DINOv2 CNOS 路线 / `--detector yolo`），物体移出视野或丢失后从任意位置、任意角度重新入镜即可自动锁回并恢复跟踪；保留 `M` 键随时手动选框兜底。
+- **7 轴约束 QP 微分逆解与防死区安全包络**：直接使用 `SendJointSpeedsCommand`，结合动力学制动速度包络、规划前可达性预检（混合策略：明显不可达原地平滑停等、轻度擦边沿安全面贴滑）、零空间主动避限位/避奇异，完整保留机械臂固件原生保护。
+- **低抖动滤波与异常容错**：SE(3) One-Euro 速度自适应滤波（零死区偏差）+ 曝光延迟补偿 + 半遮挡/对称翻转多帧防跳变门控 + 相机 RTSP 与机械臂 RPC 瞬断容错。
+- **透明化单一配置体系**：所有软件参数集中在 [follow_config.json](gen3/config/follow_config.json)；速度上限默认 `null`，直接读取并遵循机械臂固件 `soft_limits`。
 
-- [Windows CUDA 安装与视觉跟踪](upstream/README_WINDOWS.md)
-- [Gen3 环境准备、示教与两终端操作](docs/handoff/RUNBOOK.md)
-- [机械臂网络连接](docs/handoff/NETWORK.md)
-- [坐标关系与控制逻辑](docs/handoff/ARCHITECTURE.md)
-- [Gen3 模块说明](gen3/README.md)
+## 快速开始（DGX Spark）
 
-在仓库根目录运行 `.\run_gen3.ps1 help` 查看入口。安装依赖后，可先运行不连接机械臂的模拟和回归测试：
+在仓库根目录通过 [run_linux.py](run_linux.py) 启动（自动分发到 `.venv-control` 与 `.venv` 双环境）：
 
-```powershell
-.\run_gen3.ps1 follow-demo -RunArgs @('--follow-mode','pose','--simulate')
-.\run_gen3.ps1 test
+```bash
+# 1. 离线自检与回归测试（不连接机械臂）
+python3 run_linux.py check
+python3 run_linux.py test
+python3 run_linux.py follow --simulate
+
+# 2. 首次或更换环境后读取机械臂状态与相机标定
+python3 run_linux.py read-state
+
+# 3. 双终端运行（先启终端 A，再启终端 B）
+# 终端 A（控制端；加 --execute 才下发真实运动指令）
+python3 run_linux.py follow --execute
+
+# 终端 B（视觉端；默认 --detector cad 零依赖冷启动，也可选 sam / yolo）
+python3 run_linux.py pose --publish-pose
+# 或使用 FastSAM + DINOv2（首次需先执行 python3 run_linux.py setup-sam）
+python3 run_linux.py pose --publish-pose --detector sam --detector-model FastSAM-s.pt --descriptor dinov2
 ```
 
-真实跟随需先按操作说明安装依赖、读取设备状态和相机标定，再启动终端 A：
+控制终端快捷键：`T` 示教相对位姿 · `G` 开始/恢复跟随 · `P`/`Space` 暂停 · `R` 重置视觉会话（保留示教）· `Q`/`Esc` 退出。
 
-```powershell
-.\run_gen3.ps1 follow-demo -RunArgs @('--follow-mode','pose','--execute')
+## 目录结构
+
+```text
+run_linux.py                 # DGX Spark 统一入口（自动调度控制/视觉双虚拟环境）
+SR300_step_target_M4.stl     # 当前默认测试工件 CAD 模型
+docs/
+  ARCHITECTURE.md            # 系统架构、控制算法与参数体系说明
+  RUNBOOK.md                 # DGX Spark 环境配置、网络、操作与排障手册
+gen3/                        # 机械臂控制、运动学、相机取流与回归测试
+  config.py                  # 配置加载、STL/OBJ 自动几何解析、固件限值合成
+  config/follow_config.json  # 唯一参数配置文件
+  follower.py                # 7 轴跟随主入口（Gen3RobotClient / FollowerSession）
+  follow_controller.py       # 跟随状态机（FollowController）
+  geometry_control.py        # SE(3) 几何变换与笛卡尔速度整形
+  kinematics.py              # 7 轴运动学、可达性预检、SafeQPIKSolver
+  pose_filter.py             # SE(3) One-Euro 滤波与多帧跳变门控
+  rgbd.py / camera.py / depth.py / alignment.py  # UDP RTSP 取流与 RGB-D 对齐
+  offline_sim.py             # 7 轴无硬件闭环仿真
+  tests/                     # 全量离线单元测试（126 项）
+upstream/                    # FoundationPose CUDA 推理与视觉重定位
+  run_vision.py              # 视觉推理主入口
+  live_runner.py             # 异步视觉流水线与统一冷启动/跟踪主循环
+  relocalizer.py             # TrackingStateMachine（丢失检测、重定位与抗翻转）
+  object_detector.py         # 可插拔 2D 检测器（CAD / SAM+CAD / YOLO / 外观）
+  cad_templates.py           # 42 视角 CAD 模板渲染与 DINOv2 / 几何匹配
+  tracking_monitor.py        # CAD 表面深度一致性与遮挡监测
+  pose_output.py             # 位姿/丢失状态原子发布
+  rgbd_stream.py             # 本地回环 RGB-D 流客户端（指数退避重连）
+tools/
+  spark_readonly_smoke.sh    # DGX Spark 只读硬件冒烟测试脚本
 ```
 
-终端 B：
+## 文档与许可
 
-```powershell
-.\run_gen3.ps1 pose -RunArgs @('--publish-pose')
-```
-
-B 中按 SPACE 冻结预览、圈选物体、Enter 初始化；A 中按 T 示教、G 开始跟随、P 暂停、Q 退出。由距离或画面覆盖率越界触发的暂停，可在连续三张有效新图通过检查后沿用原示教关系自动恢复。人工暂停或观测质量失效会取消自动恢复。
-
-仓库包含与默认阶梯件对应的 STL、源码、合成回归样例和操作说明。模型权重、Python 环境、实际设备标定、实验数据与编译缓存需在本地准备，不随源码提交。当前设备适配面向七轴 Gen3 视觉型号和 Kortex 2.8；没有全臂避障或自动重定位，部署时需核对实际硬件与标定。
-
-## 设计方案
-
-- [完整方案与新手分步任务](docs/Gen3-FoundationPose-6D跟随Demo方案.md)
-- [配图清单与生成提示词](docs/imgs/outline.md)
-- [插图内容检查记录](docs/imgs/review.md)
-- [参考图片来源](docs/imgs/references/sources.md)
-
-方案中的插图为生成式工程示意，不是实机照片或测试结果。实际设备配置、标定、运行性能与停止行为需按方案验证。
-
-## 来源与许可
-
-位姿估计基于 [NVIDIA FoundationPose](https://github.com/NVlabs/FoundationPose)。保留 [LICENSE](LICENSE)、[来源与改动说明](NOTICE.md) 以及 `gen3/third_party/` 下的第三方归属。Windows 适配只包含使用已知网格的推理路径。
+- [系统架构与控制算法](docs/ARCHITECTURE.md)
+- [DGX Spark 部署与运行手册](docs/RUNBOOK.md)
+- 位姿估计基于 [NVIDIA FoundationPose](https://github.com/NVlabs/FoundationPose)，完整保留 [LICENSE](LICENSE)、[NOTICE.md](NOTICE.md) 及 `gen3/third_party/` 第三方声明。

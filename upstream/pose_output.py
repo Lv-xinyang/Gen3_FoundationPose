@@ -80,6 +80,11 @@ class PosePublisher:
                       **payload)
         write_snapshot(self.path, packet)
 
+    def reset_depth_offset(self):
+        """Reset cached surface-to-center offset after relocalization to a new orientation."""
+        with self.lock:
+            self.depth_position.offset = None
+
     def publish(self, frame, pose, stage, *, health=None):
         with self.lock:
             if not self.closed:

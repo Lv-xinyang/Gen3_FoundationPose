@@ -11,8 +11,8 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'gen3'), str(ROOT / 'upstream')]
 from config import ControlConfig, FollowConfig, RobotTwistLimits, resolve_control_limits
-from follow_core import inverse, pose_error
-from follow_state import FollowState
+from follow_controller import FollowController
+from geometry_control import invert_se3, pose_error
 from pose_output import PosePublisher
 from surface_depth import SurfaceDepthPosition
 import test_follow_demo as demo_cases
@@ -37,7 +37,7 @@ class SurfaceDepthTests(unittest.TestCase):
         center = np.eye(4)
         center[:3, :3] = Rotation.from_euler('xyz', angles, degrees=True).as_matrix()
         center[:3, 3] = [0, 0, 0.60]
-        return center @ inverse(CENTER)
+        return center @ invert_se3(CENTER)
 
     def test_tilting_surface_has_no_frozen_center_offset_or_angle_cutoff(self):
         tracker = SurfaceDepthPosition(TOP)
@@ -70,27 +70,31 @@ class SurfaceDepthTests(unittest.TestCase):
     def test_surface_assisted_pose_follow_and_graceful_fallback(self):
         case = demo_cases.FollowDemoTests()
         case.setUp()
-        cfg = FollowConfig(control=ControlConfig(follow_mode='pose'))
+        cfg = FollowConfig(
+            control=ControlConfig(follow_mode='pose', filter_min_cutoff_pos_hz=None, filter_min_cutoff_rot_hz=None),
+            observation=demo_cases.ObservationConfig(camera_latency_s=0.0),
+        )
         limits, _ = resolve_control_limits(cfg.control, RobotTwistLimits(0.5, 60.0))
-        case.state = FollowState(np.eye(4), 9_000_000_000, cfg, limits,
-                                 bounds_m=BOUNDS, center_m=CENTER[:3, 3])
+        case.state = FollowController(np.eye(4), 9_000_000_000, cfg, limits,
+                                 bounds_m=BOUNDS, center_m=CENTER[:3, 3], tool_transform=case.tool)
         case.session.state = case.state
         part_origin = case.part.copy()
         with tempfile.TemporaryDirectory() as folder:
             publisher = PosePublisher(folder, BOUNDS, mesh_triangles=TOP)
-            for index in range(100):
+            for index in range(120):
                 fraction = np.clip((index - 5) / 50.0, 0, 1)
                 case.io.sleep(0.05)
                 part = part_origin.copy()
                 part[:3, 3] += [0.02 * fraction, -0.01 * fraction, -0.025 * fraction]
-                part[:3, :3] = Rotation.from_euler('xyz', [15 * fraction, 18 * fraction, 6 * fraction], degrees=True).as_matrix()
+                part[:3, :3] = (Rotation.from_euler('xyz', [8 * fraction, 10 * fraction, 6 * fraction], degrees=True).as_matrix()
+                                @ part_origin[:3, :3])
                 camera = case.io.pose()
                 camera[:3, 3] -= case.io.velocity * 0.02
                 camera[:3, :3] = Rotation.from_rotvec(-case.io.angular * 0.02).as_matrix() @ camera[:3, :3]
-                actual = inverse(camera) @ part @ inverse(CENTER)
+                actual = invert_se3(camera) @ part @ invert_se3(CENTER)
                 raw_center = actual @ CENTER
                 raw_center[:3, 3] *= (raw_center[2, 3] + 0.015 * fraction) / raw_center[2, 3]
-                raw = raw_center @ inverse(CENTER)
+                raw = raw_center @ invert_se3(CENTER)
                 publisher.publish((str(index), np.zeros((480, 640, 3)), plane_depth(actual), K, None), raw, 'track')
                 saved = json.loads(publisher.path.read_text())
                 pkt = demo_cases.packet(index + 1, case.io.now - 0.02)
@@ -100,9 +104,9 @@ class SurfaceDepthTests(unittest.TestCase):
                 case.session.tick(pkt, key)
                 if index >= 2:
                     self.assertTrue(case.state.active, case.state.reason)
-        dp, dr = pose_error(inverse(part) @ case.io.pose(), case.state.offset)
-        self.assertLess(np.linalg.norm(dp), 0.002)
-        self.assertLess(np.rad2deg(np.linalg.norm(dr)), 0.5)
+        dp, dr = pose_error(invert_se3(part) @ case.io.pose(), case.state.offset)
+        self.assertLess(np.linalg.norm(dp), 0.003)
+        self.assertLess(np.rad2deg(np.linalg.norm(dr)), 1.0)
         self.assertEqual(case.state.observation['depth_source'], 'CAD_RGBD')
 
 

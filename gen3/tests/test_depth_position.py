@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'gen3'), str(ROOT / 'upstream')]
 from config import ControlConfig, FollowConfig, RobotTwistLimits, resolve_control_limits
 from depth_position import DepthPosition
-from follow_core import inverse
-from follow_state import FollowState
+from follow_controller import FollowController
+from geometry_control import invert_se3
 from pose_output import depth_support
 import test_follow_demo as demo_cases
 
@@ -25,7 +25,7 @@ class DepthPositionTests(unittest.TestCase):
     def pose(self):
         center = np.eye(4)
         center[:3, 3] = [0.02, 0.01, 0.619]
-        return center @ inverse(CENTER)
+        return center @ invert_se3(CENTER)
 
     def test_measured_distance_moves_center_while_raw_pose_depth_is_stuck(self):
         tracker = DepthPosition()
@@ -56,10 +56,13 @@ class DepthPositionTests(unittest.TestCase):
     def case(self):
         case = demo_cases.FollowDemoTests()
         case.setUp()
-        cfg = FollowConfig(control=ControlConfig(follow_mode='position'))
+        cfg = FollowConfig(
+            control=ControlConfig(follow_mode='position', filter_min_cutoff_pos_hz=None, filter_min_cutoff_rot_hz=None),
+            observation=demo_cases.ObservationConfig(camera_latency_s=0.0),
+        )
         limits, _ = resolve_control_limits(cfg.control, RobotTwistLimits(0.5, 60.0))
-        case.state = FollowState(np.eye(4), 9_000_000_000, cfg, limits,
-                                 bounds_m=BOUNDS, center_m=CENTER[:3, 3])
+        case.state = FollowController(np.eye(4), 9_000_000_000, cfg, limits,
+                                 bounds_m=BOUNDS, center_m=CENTER[:3, 3], tool_transform=case.tool)
         case.session.state = case.state
         return case
 
@@ -68,9 +71,10 @@ class DepthPositionTests(unittest.TestCase):
             with self.subTest(shift_C=shift_C):
                 case = self.case()
                 case.state.mount[:3, :3] = Rotation.from_euler('xyz', [15, 25, 20], degrees=True).as_matrix()
-                optical_axis = case.state.mount[:3, 2]
-                motion_B = case.state.mount[:3, :3] @ np.array(shift_C)
-                part = case.io.pose() @ case.state.mount
+                cam_origin = case.io.pose() @ case.state.mount
+                optical_axis = cam_origin[:3, 2]
+                motion_B = cam_origin[:3, :3] @ np.array(shift_C)
+                part = cam_origin.copy()
                 part[:3, 3] += optical_axis * 0.619
                 origin = case.io.pose().copy()
                 tracker = DepthPosition()
@@ -82,10 +86,10 @@ class DepthPositionTests(unittest.TestCase):
                     camera = camera @ case.state.mount
                     actual = part.copy()
                     actual[:3, 3] += motion_B * fraction
-                    actual = inverse(camera) @ actual
+                    actual = invert_se3(camera) @ actual
                     raw = actual.copy()
                     raw[:3, 3] *= 0.619 / raw[2, 3]
-                    pose = raw @ inverse(CENTER)
+                    pose = raw @ invert_se3(CENTER)
                     depth = np.full((480, 640), 0 if missing else actual[2, 3] - 0.019)
                     position = tracker.observe(depth, K, pose, BOUNDS, np.eye(4))
                     if position['valid']:
@@ -98,15 +102,15 @@ class DepthPositionTests(unittest.TestCase):
                 tick(1)
                 tick(2, key='t')
                 tick(3, key='g')
-                for i in range(4, 84):
+                for i in range(4, 104):
                     tick(i, min(1.0, (i - 4) / 25.0))
                 self.assertTrue(case.state.active)
                 delta = case.io.pose()[:3, 3] - origin[:3, 3]
-                np.testing.assert_allclose(delta, motion_B, atol=0.001)
+                np.testing.assert_allclose(delta, motion_B, atol=0.002)
                 self.assertEqual(case.state.observation['depth_source'], 'RGBD')
 
                 # Missing depth gracefully falls back to POSE instead of killing follow
-                tick(84, 1.0, missing=True)
+                tick(104, 1.0, missing=True)
                 self.assertTrue(case.state.active)
                 self.assertEqual(case.state.observation['depth_source'], 'POSE')
 

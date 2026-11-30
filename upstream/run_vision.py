@@ -1,4 +1,4 @@
-"""FoundationPose model-based inference on CUDA/MPS/CPU, with optional RealSense RGB-D."""
+"""FoundationPose 6D vision runner for DGX Spark CUDA (Gen3 RGB-D stream or offline demo)."""
 import argparse
 import csv
 import json
@@ -199,88 +199,43 @@ def select_mask(rgb, depth=None):
         cv2.destroyWindow(title)
 
 
-def realsense_frames(args):
-    try:
-        import pyrealsense2 as rs
-    except ImportError as exc:
-        raise RuntimeError('pyrealsense2 is not installed for this Python. See README_WINDOWS.md for setup.') from exc
-    pipeline, cfg = rs.pipeline(), rs.config()
-    if args.serial:
-        cfg.enable_device(args.serial)
-    cfg.enable_stream(rs.stream.color, 640, 480, rs.format.rgb8, 30)
-    cfg.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-    started = False
-    try:
-        profile = pipeline.start(cfg)
-        started = True
-        scale = profile.get_device().first_depth_sensor().get_depth_scale()
-        align = rs.align(rs.stream.color)
-        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-        k = np.array([[intr.fx, 0, intr.ppx], [0, intr.fy, intr.ppy], [0, 0, 1]], np.float32)
-        model = str(intr.model).split('.')[-1]
-        map_x, map_y = color_rectification_maps(k, intr.coeffs, (intr.width, intr.height), model)
-        for _ in range(30):
-            pipeline.wait_for_frames(10000)
-        i = 0
-        while True:
-            frames = align.process(pipeline.wait_for_frames(10000))
-            color, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
-            if not color or not depth_frame:
-                continue
-            rgb = np.asanyarray(color.get_data()).copy()
-            depth = realsense_depth_metres(np.asanyarray(depth_frame.get_data()), scale, args.min_depth, args.max_depth)
-            rgb = cv2.remap(rgb, map_x, map_y, cv2.INTER_LINEAR)
-            depth = cv2.remap(depth, map_x, map_y, cv2.INTER_NEAREST)
-            # The exact frozen first RGB-D pair is used for mask creation and registration.
-            yield f'{i:06d}', rgb, depth, k, None
-            i += 1
-    except RuntimeError as exc:
-        raise CameraCaptureError(
-            'RealSense capture stopped. Check the camera USB connection and close '
-            'other camera applications, then restart. SDK error: ' + str(exc)
-        ) from exc
-    finally:
-        if started:
-            try:
-                pipeline.stop()
-            except RuntimeError as exc:
-                # On unplug/reset, the SDK may already have stopped internally.
-                # Preserve the original capture failure (or normal user exit).
-                logging.warning('RealSense cleanup after stream ended: %s', exc)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', choices=['demo', 'realsense', 'stream'], default='demo')
-    parser.add_argument('--stream-url', default='http://127.0.0.1:8765', help='Local Windows RGB-D server URL for WSL inference.')
+    parser.add_argument('--source', choices=['demo', 'stream'], default='demo')
+    parser.add_argument('--stream-url', default='http://127.0.0.1:8765', help='Local loopback RGB-D HTTP stream URL.')
     parser.add_argument('--scene', type=Path, default=ROOT / 'demo_data/mustard0')
-    parser.add_argument('--mesh', type=Path, help='Required for your own RealSense object; mesh dimensions in metres.')
+    parser.add_argument('--mesh', type=Path, help='CAD mesh (.stl / .obj) of the tracked object.')
     parser.add_argument('--mesh-scale', type=float, default=1., help='Use 0.001 for a mesh authored in millimetres.')
     parser.add_argument('--mesh-color', type=int, nargs=3, metavar=('R', 'G', 'B'), help='Override mesh appearance with an RGB color in 0–255; useful for untextured STL.')
     parser.add_argument('--device', choices=['auto', 'mps', 'cpu', 'cuda'], default='auto')
-    parser.add_argument('--batch-size', type=int, default=8)
-    parser.add_argument('--render-batch-size', type=int, default=32, help='Maximum candidate poses per render call; reduce for smaller GPUs.')
+    parser.add_argument('--batch-size', type=int, default=64)
+    parser.add_argument('--render-batch-size', type=int, default=128, help='Maximum candidate poses per render call.')
     parser.add_argument('--max-frames', type=int, default=3, help='0 runs all frames; default is a short validation.')
     parser.add_argument('--est-iters', type=int, default=5)
     parser.add_argument('--track-iters', type=int, default=2)
     parser.add_argument('--reloc-iters', type=int, default=3, help='Refiner iterations during global automatic re-localization.')
-    parser.add_argument('--detector', choices=['auto', 'yolo', 'none'], default='auto',
-                        help='2D object detector for automatic re-localization: auto (built-in RGB-D appearance), yolo (ultralytics), or none.')
-    parser.add_argument('--detector-model', type=Path, default=None, help='Model weights path (.pt) when --detector yolo.')
+    parser.add_argument('--detector', choices=['cad', 'sam', 'yolo', 'auto', 'none'], default='cad',
+                        help='2D detector for cold-start & re-localization: cad (built-in RGB-D + CAD templates, zero deps), '
+                             'sam (FastSAM/SAM2 + CAD templates), yolo (ultralytics YOLO/YOLO-Seg), auto (appearance after manual init), or none.')
+    parser.add_argument('--detector-model', type=Path, default=None,
+                        help='Model weights path (.pt): required for --detector yolo; optional for --detector sam (default FastSAM-s.pt or sam2.1_t.pt).')
     parser.add_argument('--detector-prompt', default=None, help='Optional text class prompt for open-vocabulary YOLO/YOLOE models.')
+    parser.add_argument('--descriptor', choices=['auto', 'dinov2', 'shape'], default='auto',
+                        help='CAD template visual descriptor for --detector cad/sam: auto (cached DINOv2 else shape), dinov2 (CNOS ViT), or shape (offline geometric).')
+    parser.add_argument('--descriptor-model', type=Path, default=None, help='Optional local DINOv2 hub directory or TorchScript weights path.')
+    parser.add_argument('--manual-init', action='store_true', help='Force manual first-frame outline selection instead of zero-shot auto cold-start.')
     parser.add_argument('--lost-frames', type=int, default=4, help='Consecutive bad frames before entering LOST state.')
     parser.add_argument('--depth-tolerance-m', type=float, default=0.03, help='CAD surface-to-depth consistency tolerance in metres.')
     parser.add_argument('--output', type=Path, help='Must not already exist.')
     parser.add_argument('--display', action='store_true')
-    parser.add_argument('--preview', action='store_true', help='Show live RGB/depth first; SPACE freezes a frame for mask selection.')
-    parser.add_argument('--pipeline', action='store_true', help='Replay demo data through the live capture/inference pipeline; always enabled for RealSense.')
-    parser.add_argument('--target-fps', type=float, default=10., help='Display refresh target and measured pose throughput target.')
-    parser.add_argument('--capture-fps', type=float, default=0., help='0 preserves demo nanosecond timestamps; positive values override replay rate. RealSense uses 30Hz.')
+    parser.add_argument('--preview', action='store_true', help='Show live RGB/depth first; SPACE freezes a frame for manual mask selection.')
+    parser.add_argument('--pipeline', action='store_true', help='Replay demo data through the live capture/inference pipeline; always enabled for stream.')
+    parser.add_argument('--target-fps', type=float, default=20., help='Display refresh target and measured pose throughput target.')
+    parser.add_argument('--capture-fps', type=float, default=0., help='0 preserves demo nanosecond timestamps; positive values override replay rate.')
     parser.add_argument('--save-frames', action='store_true', help='Also save live/replay overlay images; can reduce display throughput.')
-    parser.add_argument('--publish-pose', action='store_true', help='Publish pose and coarse depth support for local preview/follow consumers; this process does not control a robot.')
-    parser.add_argument('--serial', help='Optional RealSense serial number.')
-    parser.add_argument('--min-depth', type=float, default=.1, help='RealSense minimum accepted depth in metres.')
-    parser.add_argument('--max-depth', type=float, default=3., help='RealSense maximum accepted depth in metres.')
+    parser.add_argument('--publish-pose', action='store_true', help='Publish pose and depth support for follower; this process does not control a robot.')
+    parser.add_argument('--min-depth', type=float, default=.1, help='Minimum accepted depth in metres.')
+    parser.add_argument('--max-depth', type=float, default=3., help='Maximum accepted depth in metres.')
     parser.add_argument('--check', action='store_true', help='Check weights, inputs and selected torch backend without inference.')
     args = parser.parse_args()
     if args.mesh_color is not None and any(c < 0 or c > 255 for c in args.mesh_color):
@@ -293,8 +248,8 @@ def main():
         parser.error('Batch size, iteration counts, lost-frames, depth tolerance and mesh scale must be positive; max-frames must be nonnegative.')
     if args.detector == 'yolo' and args.detector_model is None:
         parser.error('--detector yolo requires --detector-model <weights.pt>.')
-    if args.source in ('realsense', 'stream') and args.mesh is None:
-        parser.error('--mesh is required for RealSense; use the model of the physical object you will track.')
+    if args.source == 'stream' and args.mesh is None:
+        parser.error('--mesh is required for live stream; use the CAD model of the physical object you will track.')
     if args.preview and (not args.display or args.source == 'demo'):
         parser.error('--preview requires --display and a live camera source.')
     os.environ['FOUNDATIONPOSE_DEVICE'] = args.device
@@ -302,9 +257,6 @@ def main():
     os.environ['FOUNDATIONPOSE_RENDER_BATCH_SIZE'] = str(args.render_batch_size)
     print('[1/4] Loading PyTorch and selecting the device (60 second timeout)...', flush=True)
     import faulthandler
-    # A stalled native import cannot reliably be interrupted by a Python
-    # signal handler. The watchdog prints the stack and exits the process;
-    # the Windows launcher then releases the camera in its finally block.
     faulthandler.dump_traceback_later(60, exit=True)
     try:
         from inference_device import DEVICE
@@ -321,10 +273,6 @@ def main():
     if args.source == 'demo':
         first = next(demo_frames(args.scene))
         validate_frame(*first[1:])
-    elif args.source == 'realsense':
-        import importlib.util
-        if importlib.util.find_spec('pyrealsense2') is None:
-            parser.error('pyrealsense2 is unavailable. See README_WINDOWS.md.')
     elif args.source == 'stream' and args.check:
         from rgbd_stream import stream_frames
         checked_frames = stream_frames(args.stream_url)
@@ -346,7 +294,7 @@ def main():
     import trimesh
     logging.getLogger().setLevel(logging.WARNING)
     set_seed(0)
-    out = make_output_dir(args.output or ROOT / 'debug' / f'portable-{time.time_ns()}')
+    out = make_output_dir(args.output or ROOT / 'debug' / f'vision-{time.time_ns()}')
     metadata = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     metadata.update(device=DEVICE, torch=torch.__version__, mesh=str(mesh_path), pose_convention='object_to_camera; OpenCV axes; translation in metres')
     (out / 'run.json').write_text(json.dumps(metadata, indent=2))
@@ -366,11 +314,14 @@ def main():
         from rgbd_stream import stream_frames
         frames = stream_frames(args.stream_url)
     else:
-        frames = demo_frames(args.scene) if args.source == 'demo' else realsense_frames(args)
+        frames = demo_frames(args.scene)
     if args.source != 'demo' or args.pipeline:
-        print('[4/4] Waiting for an RGB-D frame; the object selection window opens next.', flush=True)
-        from live_runner import run_live
-        run_live(args, frames, est, out, to_origin, bbox)
+        if args.detector in ('cad', 'sam', 'yolo') and not args.manual_init and args.source != 'demo':
+            print(f'[4/4] Waiting for RGB-D frames (zero-shot auto cold-start: detector={args.detector}, descriptor={args.descriptor}; press M anytime for manual select).', flush=True)
+        else:
+            print('[4/4] Waiting for an RGB-D frame; the object selection window opens next.', flush=True)
+        from live_runner import run_vision_loop
+        run_vision_loop(args, frames, est, out, to_origin, bbox)
         return
     processed = 0
     try:

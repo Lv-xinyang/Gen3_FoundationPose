@@ -13,11 +13,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'gen3'), str(ROOT / 'upstream')]
 
 from config import ControlConfig, FollowConfig, RobotTwistLimits, resolve_control_limits
-from follow_core import inverse
-from follow_state import FollowState
+from follow_controller import FollowController
+from geometry_control import invert_se3
 from object_detector import RGBDAppearanceDetector, create_detector
 from pose_output import PosePublisher
-from relocalizer import PoseTrackerManager
+from relocalizer import TrackingStateMachine
 from tracking_monitor import TrackingMonitor
 import test_follow_demo as demo_cases
 
@@ -91,27 +91,43 @@ class FakeEstimator:
         self.register_calls = 0
         self.next_track_pose = None
         self.next_register_pose = None
+        self.fail_register_predicate = None
+        self.corrupt_pose_last_on_miss = False
+        self._tf_to_centered = np.eye(4, dtype=np.float64)
+        self._tf_to_centered[:3, 3] = -np.array([CENTER[0], CENTER[1], 0.0])
 
     def register(self, K, rgb, depth, ob_mask, iteration=5):
         self.register_calls += 1
         if self.next_register_pose is not None:
             pose = self.next_register_pose.copy()
+            centered = pose @ np.linalg.inv(self._tf_to_centered)
         else:
             ys, xs = np.where(ob_mask > 0)
             valid = (ob_mask > 0) & (depth > 0.05)
             z = float(np.median(depth[valid]))
             uc, vc = (xs.min() + xs.max()) / 2.0, (ys.min() + ys.max()) / 2.0
             center = (np.linalg.inv(K) @ np.array([uc, vc, 1.0])) * z
-            pose = np.eye(4, dtype=np.float64)
-            pose[:3, 3] = center - np.array([CENTER[0], CENTER[1], 0.0])
-        self.pose_last = pose.copy()
+            if self.fail_register_predicate is not None and self.fail_register_predicate(center):
+                # Return a wrong-depth pose that fails CAD surface verification
+                bad = np.eye(4, dtype=np.float64)
+                bad[:3, 3] = np.array([0.0, 0.0, 3.0])
+                return bad
+            centered = np.eye(4, dtype=np.float64)
+            centered[:3, 3] = center
+            pose = centered @ self._tf_to_centered
+        self.pose_last = centered.copy()
         return pose
 
     def track_one(self, K, rgb, depth, iteration=2):
         self.track_calls += 1
         if self.next_track_pose is not None:
             return self.next_track_pose.copy()
-        return self.pose_last.copy()
+        pose = self.pose_last @ self._tf_to_centered
+        if self.corrupt_pose_last_on_miss:
+            # Simulate diverged track_one corrupting pose_last rotation on a miss
+            self.pose_last = self.pose_last.copy()
+            self.pose_last[:3, :3] = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        return pose
 
 
 class TrackingMonitorTests(unittest.TestCase):
@@ -164,7 +180,33 @@ class DetectorTests(unittest.TestCase):
             [0.12, -0.04, 0.52], add_white_wall=True, add_hand=True, present=False
         )
         cands_empty = detector.detect(rgb2, depth2, K)
-        self.assertEqual(cands_empty, [])
+        # Note: with depth fallback enabled, a foreground hand of matching metric size
+        # may be proposed as a depth_fallback candidate (and later rejected by CAD verification),
+        # so verify no 'appearance' false positives are emitted here.
+        self.assertEqual([c for c in cands_empty if c.source == 'appearance'], [])
+
+    def test_rgbd_detector_handles_shadow_corner_and_depth_fallback(self):
+        detector = RGBDAppearanceDetector(DIAMETER)
+        rgb0, depth0, mask0, _ = render_box_scene([0.0, 0.0, 0.60])
+        detector.update_appearance(rgb0, depth0, mask0)
+
+        # 1. Object moved to an arbitrary corner under heavy shadow (darkened by ~90 in RGB)
+        rgb_shadow, depth_shadow, mask_shadow, _ = render_box_scene([-0.14, -0.09, 0.52], present=True)
+        rgb_shadow[mask_shadow] = [145, 148, 150]
+        cands_shadow = detector.detect(rgb_shadow, depth_shadow, K)
+        self.assertTrue(cands_shadow, 'Expected appearance match even under heavy shadow')
+        self.assertEqual(cands_shadow[0].source, 'appearance')
+        overlap = np.count_nonzero(cands_shadow[0].mask & mask_shadow) / max(1, np.count_nonzero(mask_shadow))
+        self.assertGreater(overlap, 0.80)
+
+        # 2. Extreme colored illumination defeats color matching -> pure-depth foreground fallback
+        rgb_weird, depth_weird, mask_weird, _ = render_box_scene([0.13, 0.08, 0.50], present=True)
+        rgb_weird[mask_weird] = [30, 115, 145]
+        cands_fb = detector.detect(rgb_weird, depth_weird, K)
+        self.assertTrue(cands_fb, 'Expected depth-only fallback when color changes drastically')
+        self.assertEqual(cands_fb[0].source, 'depth_fallback')
+        overlap_fb = np.count_nonzero(cands_fb[0].mask & mask_weird) / max(1, np.count_nonzero(mask_weird))
+        self.assertGreater(overlap_fb, 0.80)
 
     def test_create_detector_modes(self):
         self.assertIsNone(create_detector('none', DIAMETER))
@@ -179,7 +221,7 @@ class RelocalizerStateMachineTests(unittest.TestCase):
         monitor = TrackingMonitor(TOP_TRIS, BOUNDS)
         detector = RGBDAppearanceDetector(DIAMETER)
         est = FakeEstimator()
-        mgr = PoseTrackerManager(
+        mgr = TrackingStateMachine(
             est, monitor, detector,
             lost_consecutive_frames=3,
             confirm_frames=2,
@@ -225,7 +267,105 @@ class RelocalizerStateMachineTests(unittest.TestCase):
         res_rec = mgr.step(rgb_back, depth_back, K)
         self.assertEqual(res_rec.state, 'TRACKING')
         self.assertEqual(res_rec.reason, 'RECOVERED')
+        self.assertTrue(res_rec.relocalized)
         self.assertIsNotNone(res_rec.pose)
+
+    def test_spatial_rejection_cache_skips_distractor_and_finds_real_object(self):
+        now = [20.0]
+        monitor = TrackingMonitor(TOP_TRIS, BOUNDS)
+        detector = RGBDAppearanceDetector(DIAMETER)
+        est = FakeEstimator()
+        mgr = TrackingStateMachine(
+            est, monitor, detector,
+            lost_consecutive_frames=2,
+            confirm_frames=2,
+            reloc_cooldown_s=0.1,
+            reject_ttl_s=5.0,
+            clock=lambda: now[0],
+        )
+
+        # Initialize on target, then force LOST
+        rgb0, depth0, mask0, pose0 = render_box_scene([0.0, 0.0, 0.58])
+        est.next_register_pose = pose0
+        mgr.initialize(rgb0, depth0, K, mask0)
+        mgr.force_lost()
+        est.next_register_pose = None
+        # Any candidate on the left side (x < 0) is a non-CAD white distractor
+        est.fail_register_predicate = lambda c: float(c[0]) < 0.0
+
+        # Frame 1: only distractor on the left -> tried once, fails CAD check, cached in rejection list
+        rgb_dist, depth_dist, _, _ = render_box_scene([-0.12, 0.0, 0.54], present=True)
+        now[0] += 0.2
+        r1 = mgr.step(rgb_dist, depth_dist, K)
+        self.assertEqual(r1.state, 'LOST')
+        self.assertEqual(r1.reason, 'CANDIDATE_REJECTED')
+        regs_after_first = est.register_calls
+
+        # Frame 2 (within 5s TTL): distractor is skipped without burning GPU register()
+        now[0] += 0.5
+        r2 = mgr.step(rgb_dist, depth_dist, K)
+        self.assertEqual(r2.state, 'LOST')
+        self.assertEqual(r2.reason, 'ALL_CANDIDATES_RECENTLY_REJECTED')
+        self.assertEqual(est.register_calls, regs_after_first)
+
+        # Frame 3: real object enters on the far right while distractor remains on the left
+        rgb_both, depth_both, mask_real, _ = render_box_scene([0.13, -0.05, 0.50], present=True)
+        # Paste the distractor from rgb_dist into the left half of rgb_both
+        rgb_both[:, :290] = rgb_dist[:, :290]
+        depth_both[:, :290] = depth_dist[:, :290]
+        now[0] += 0.2
+        r3 = mgr.step(rgb_both, depth_both, K)
+        self.assertEqual(r3.state, 'CONFIRMING')
+        self.assertEqual(est.register_calls, regs_after_first + 1)  # skipped distractor, registered real object directly
+
+    def test_confirming_motion_tolerant_recenter_recovers_moving_object(self):
+        now = [30.0]
+        monitor = TrackingMonitor(TOP_TRIS, BOUNDS)
+        detector = RGBDAppearanceDetector(DIAMETER)
+        est = FakeEstimator()
+        mgr = TrackingStateMachine(
+            est, monitor, detector,
+            lost_consecutive_frames=2,
+            confirm_frames=2,
+            reloc_cooldown_s=0.1,
+            clock=lambda: now[0],
+        )
+
+        rgb0, depth0, mask0, pose0 = render_box_scene([0.0, 0.0, 0.58])
+        est.next_register_pose = pose0
+        mgr.initialize(rgb0, depth0, K, mask0)
+        mgr.force_lost()
+        est.next_register_pose = None
+        est.next_track_pose = None
+
+        # Object enters at left -> register() locks there -> CONFIRMING
+        rgb_a, depth_a, _, _ = render_box_scene([-0.10, 0.04, 0.52], present=True)
+        now[0] += 0.2
+        res_conf = mgr.step(rgb_a, depth_a, K)
+        self.assertEqual(res_conf.state, 'CONFIRMING')
+
+        # During register() latency, handheld object shifted 11 cm to the right!
+        # Also simulate bad track_one corrupting pose_last rotation on the miss.
+        est.corrupt_pose_last_on_miss = True
+        rgb_b, depth_b, _, _ = render_box_scene([0.01, 0.04, 0.52], present=True)
+        now[0] += 0.05
+        res_rec = mgr.step(rgb_b, depth_b, K)
+        self.assertEqual(res_rec.state, 'TRACKING')
+        self.assertEqual(res_rec.reason, 'RECOVERED')
+        self.assertTrue(res_rec.relocalized)
+        # Rotation must stay clean identity (restored from _confirm_pose_centered, not corrupted)
+        np.testing.assert_allclose(res_rec.pose[:3, :3], np.eye(3), atol=1e-5)
+
+    def test_pose_publisher_reset_depth_offset(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pub = PosePublisher(folder, BOUNDS)
+            rgb, depth, _, pose = render_box_scene([0.0, 0.0, 0.58])
+            pub.publish(('1', rgb, depth, K, None), pose, 'track')
+            self.assertIsNotNone(pub.depth_position.offset)
+            pub.reset_depth_offset()
+            self.assertIsNone(pub.depth_position.offset)
+            pub.publish(('2', rgb, depth, K, None), pose, 'reloc_global')
+            self.assertIsNotNone(pub.depth_position.offset)
 
 
 class ControlAutoResumeTests(unittest.TestCase):
@@ -287,7 +427,7 @@ class ControlAutoResumeTests(unittest.TestCase):
         # With auto_resume_on_relocalize=False, lost never sets waiting_relocalize
         cfg = FollowConfig(control=ControlConfig(auto_resume_on_relocalize=False))
         limits, _ = resolve_control_limits(cfg.control, RobotTwistLimits(0.5, 60.0))
-        case.state = FollowState(np.eye(4), 9_000_000_000, cfg, limits,
+        case.state = FollowController(np.eye(4), 9_000_000_000, cfg, limits,
                                  bounds_m=demo_cases.BOUNDS, center_m=demo_cases.CENTER)
         case.session.state = case.state
         case.teach_enable()

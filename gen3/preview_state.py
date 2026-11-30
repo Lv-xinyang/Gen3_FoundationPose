@@ -6,8 +6,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from config import FollowConfig
-from follow_core import (ControlLimits, VelocityController, follow_target,
-                         part_in_base, pose_error, rigid, teach_offset)
+from geometry_control import (ControlLimits, VelocityController,
+                              compute_6dof_target, compute_relative_offset,
+                              object_pose_in_base, pose_error, validate_se3)
 
 
 def sdk_pose(raw, prefix='tool_pose_'):
@@ -16,7 +17,7 @@ def sdk_pose(raw, prefix='tool_pose_'):
     # x-y-z fixed-axis rotations: Rz(theta_z) Ry(theta_y) Rx(theta_x).
     result[:3, :3] = Rotation.from_euler(
         'xyz', [raw[prefix + 'theta_' + axis] for axis in 'xyz'], degrees=True).as_matrix()
-    return rigid(result)
+    return validate_se3(result)
 
 
 class FeedbackHistory:
@@ -27,7 +28,7 @@ class FeedbackHistory:
         if receive_ns < request_ns or request_ns < 0:
             raise ValueError('Invalid feedback read times')
         stamp = (request_ns + receive_ns) / 2e9
-        value = (stamp, rigid(transform), (receive_ns - request_ns) / 1e9)
+        value = (stamp, validate_se3(transform), (receive_ns - request_ns) / 1e9)
         if self.samples and stamp < self.samples[-1][0]:
             raise ValueError('Feedback clock regressed')
         if self.samples and stamp == self.samples[-1][0]:
@@ -55,7 +56,7 @@ class PreviewState:
     """Read-only target preview state without hardcoded object dimensions or latches."""
     def __init__(self, T_G_C, start_ns, config=None, control_limits=None, *,
                  bounds_m=None, center_m=None):
-        self.mount = rigid(T_G_C)
+        self.mount = validate_se3(T_G_C)
         self.start_ns = start_ns
         self.config = config or FollowConfig()
         self.control_limits = control_limits or ControlLimits(
@@ -148,12 +149,12 @@ class PreviewState:
             if not self.history.samples or now - self.history.samples[-1][0] >= self.control_limits.feedback_timeout_s:
                 return self.pause('FEEDBACK_STALE')
 
-            pose_mat = rigid(packet['T_C_O'], 'T_C_O')
+            pose_mat = validate_se3(packet['T_C_O'], 'T_C_O')
             center_C = (pose_mat @ self.center)[:3, 3]
             if center_C[2] <= 0:
                 return self.pause('OBJECT_BEHIND_CAMERA')
             at_image = self.history.at(color_ns / 1e9, max_gap_s=self.control_limits.feedback_timeout_s)
-            part = part_in_base(at_image, self.mount, pose_mat, self.center)
+            part = object_pose_in_base(at_image, self.mount, pose_mat, self.center)
             self.last_sequence = sequence
             current = self.history.samples[-1][1]
             result = dict(
@@ -167,7 +168,7 @@ class PreviewState:
             if self.offset is None:
                 if not teach:
                     return dict(result, state='READY_TO_TEACH', reason='PRESS_T_TO_SET_REFERENCE')
-                self.offset = teach_offset(part, current)
+                self.offset = compute_relative_offset(part, current)
                 self.initial_tcp = current.copy()
                 self.initial_center_C = center_C.copy()
                 self.controller.reset(now)
@@ -178,7 +179,7 @@ class PreviewState:
                     reference_camera_to_center_m=float(np.linalg.norm(self.initial_center_C)),
                     reference_camera_center_z_m=float(self.initial_center_C[2]),
                 )
-            target = follow_target(part, self.offset)
+            target = compute_6dof_target(part, self.offset)
             decision = self.controller.step(
                 target, current, observation_at=oldest_ns / 1e9,
                 feedback_at=self.history.samples[-1][0], now=now, observation_valid=True,

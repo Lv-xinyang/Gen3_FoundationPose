@@ -2,11 +2,11 @@
 
 Clear separation of parameter ownership:
 - Robot firmware limits (`RobotTwistLimits`): read directly from Kortex
-  `GetAllKinematicSoftLimits` (CARTESIAN_JOYSTICK) / `GetKinematicHardLimits`.
+  `GetAllKinematicSoftLimits` (CARTESIAN_JOYSTICK & ANGULAR_JOYSTICK) /
+  `GetKinematicHardLimits`.
 - Software overrides (`ControlConfig` / `ObservationConfig`): optional user
-  settings loaded from JSON and/or CLI. A value of `None` means no software
-  override is applied (speed limits default to the robot firmware soft limits).
-- No artificial low ceilings or hardware-model hardcodes live here.
+  settings loaded from JSON and/or CLI. A speed limit of `None` means no
+  software override is applied (follows robot firmware soft_limits directly).
 """
 from dataclasses import asdict, dataclass, field
 import json
@@ -40,11 +40,7 @@ def _optional_positive(name, value):
 
 
 def load_mesh_bounds(path, scale=1.0):
-    """Compute axis-aligned bounding box [[xmin,ymin,zmin],[xmax,ymax,zmax]] in metres.
-
-    Supports binary STL, ASCII STL, and Wavefront OBJ without external mesh libraries
-    so the control environment does not need trimesh.
-    """
+    """Compute axis-aligned bounding box [[xmin,ymin,zmin],[xmax,ymax,zmax]] in metres."""
     scale = _require_positive('mesh_scale', scale)
     mesh_path = Path(path)
     if not mesh_path.is_file():
@@ -65,7 +61,6 @@ def load_mesh_bounds(path, scale=1.0):
                 tris = np.frombuffer(raw, dtype=dtype, offset=84, count=tri_count)
                 vertices = np.concatenate((tris['v0'], tris['v1'], tris['v2']), axis=0).astype(np.float64)
                 return _bounds_from_vertices(vertices, scale)
-        # ASCII STL fallback
         verts = []
         for line in raw.decode('utf-8', errors='ignore').splitlines():
             parts = line.strip().split()
@@ -104,13 +99,18 @@ class RobotConfig:
     read_timeout_ms: int = 2000
     feedback_timeout_ms: int = 800
     motion_timeout_ms: int = 200
+    comm_glitch_grace_ticks: int = 2
+    comm_recovery_timeout_s: float = 5.0
 
     def __post_init__(self):
         object.__setattr__(self, 'loop_period_s', _require_positive('loop_period_s', self.loop_period_s))
+        object.__setattr__(self, 'comm_recovery_timeout_s', _require_nonnegative('comm_recovery_timeout_s', self.comm_recovery_timeout_s))
         for name in ('read_timeout_ms', 'feedback_timeout_ms', 'motion_timeout_ms'):
             val = getattr(self, name)
             if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
                 raise ValueError(f'{name} must be a positive integer')
+        if not isinstance(self.comm_glitch_grace_ticks, int) or isinstance(self.comm_glitch_grace_ticks, bool) or self.comm_glitch_grace_ticks < 0:
+            raise ValueError('comm_glitch_grace_ticks must be a nonnegative integer')
 
 
 @dataclass(frozen=True)
@@ -167,32 +167,75 @@ class ControlConfig:
     rotation_deadband_deg: float = 0.0
     linear_speed_limit_m_s: float | None = None
     angular_speed_limit_deg_s: float | None = None
-    linear_accel_limit_m_s2: float | None = None
-    angular_accel_limit_deg_s2: float | None = None
+    joint_speed_limit_deg_s: float | None = None
+    linear_accel_limit_m_s2: float | None = 0.6
+    angular_accel_limit_deg_s2: float | None = 90.0
     observation_timeout_s: float = 0.5
     feedback_timeout_s: float = 0.2
     max_step_s: float = 0.2
     continuous_deadband: bool = True
     auto_resume_on_relocalize: bool = True
+    # SE(3) One-Euro Filter & jump/occlusion outlier gate (None cutoff disables filtering)
+    filter_min_cutoff_pos_hz: float | None = 1.0
+    filter_beta_pos: float = 20.0
+    filter_min_cutoff_rot_hz: float | None = 0.5
+    filter_beta_rot: float = 8.0
+    filter_max_pos_jump_m: float | None = 0.12
+    filter_max_rot_jump_deg: float | None = 45.0
+    filter_jump_confirm_frames: int = 3
+    # Optional object velocity feedforward (0.0 disables; ready for high-speed tracking)
+    feedforward_gain: float = 0.0
+    # 7-DOF constrained QP differential IK & deadzone safety envelope parameters
+    nullspace_weight: float = 0.25
+    nullspace_gain: float = 0.6
+    singularity_damping: float = 0.002
+    limit_stop_margin_deg: float = 5.0
+    limit_slow_margin_deg: float = 25.0
+    braking_accel_scale: float = 0.75
+    reach_safety_margin_m: float = 0.035
+    min_base_radius_m: float = 0.16
+    min_z_m: float | None = None
+    enable_reachability_guard: bool = True
+    unreachable_pos_threshold_m: float = 0.06
+    unreachable_rot_threshold_deg: float = 25.0
 
     def __post_init__(self):
         if self.follow_mode not in ('position', 'pose'):
             raise ValueError("follow_mode must be 'position' or 'pose'")
-        if type(self.continuous_deadband) is not bool:
-            raise ValueError('continuous_deadband must be boolean')
-        if type(self.auto_resume_on_relocalize) is not bool:
-            raise ValueError('auto_resume_on_relocalize must be boolean')
-        for name in ('position_gain', 'rotation_gain', 'observation_timeout_s', 'feedback_timeout_s', 'max_step_s'):
+        for flag in ('continuous_deadband', 'auto_resume_on_relocalize', 'enable_reachability_guard'):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f'{flag} must be boolean')
+        for name in ('position_gain', 'rotation_gain', 'observation_timeout_s', 'feedback_timeout_s',
+                     'max_step_s', 'unreachable_pos_threshold_m', 'unreachable_rot_threshold_deg'):
             object.__setattr__(self, name, _require_positive(name, getattr(self, name)))
-        for name in ('position_deadband_m', 'rotation_deadband_deg'):
+        for name in ('position_deadband_m', 'rotation_deadband_deg',
+                     'filter_beta_pos', 'filter_beta_rot', 'feedforward_gain',
+                     'nullspace_weight', 'nullspace_gain', 'singularity_damping',
+                     'limit_stop_margin_deg', 'reach_safety_margin_m', 'min_base_radius_m'):
             object.__setattr__(self, name, _require_nonnegative(name, getattr(self, name)))
-        for name in ('linear_speed_limit_m_s', 'angular_speed_limit_deg_s',
-                     'linear_accel_limit_m_s2', 'angular_accel_limit_deg_s2'):
+        object.__setattr__(self, 'limit_slow_margin_deg', _require_positive('limit_slow_margin_deg', self.limit_slow_margin_deg))
+        if self.limit_stop_margin_deg >= self.limit_slow_margin_deg:
+            raise ValueError('limit_stop_margin_deg must be smaller than limit_slow_margin_deg')
+        if not math.isfinite(self.braking_accel_scale) or not 0.1 <= self.braking_accel_scale <= 1.0:
+            raise ValueError('braking_accel_scale must be in [0.1, 1.0]')
+        if self.min_z_m is not None and (not isinstance(self.min_z_m, (int, float)) or isinstance(self.min_z_m, bool) or not math.isfinite(self.min_z_m)):
+            raise ValueError('min_z_m must be a finite number or null')
+        if self.feedforward_gain > 1.5:
+            raise ValueError('feedforward_gain must be in [0, 1.5]')
+        for name in ('linear_speed_limit_m_s', 'angular_speed_limit_deg_s', 'joint_speed_limit_deg_s',
+                     'linear_accel_limit_m_s2', 'angular_accel_limit_deg_s2',
+                     'filter_min_cutoff_pos_hz', 'filter_min_cutoff_rot_hz',
+                     'filter_max_pos_jump_m', 'filter_max_rot_jump_deg'):
             object.__setattr__(self, name, _optional_positive(name, getattr(self, name)))
+        if (not isinstance(self.filter_jump_confirm_frames, int)
+                or isinstance(self.filter_jump_confirm_frames, bool)
+                or self.filter_jump_confirm_frames < 1):
+            raise ValueError('filter_jump_confirm_frames must be a positive integer')
 
 
 @dataclass(frozen=True)
 class ObservationConfig:
+    camera_latency_s: float = 0.04
     max_rgbd_skew_ms: float | None = 50.0
     depth_range_m: tuple[float, float] | None = None
     min_visible_box_fraction: float | None = None
@@ -200,6 +243,7 @@ class ObservationConfig:
     min_depth_support_samples: int | None = None
 
     def __post_init__(self):
+        object.__setattr__(self, 'camera_latency_s', _require_nonnegative('camera_latency_s', self.camera_latency_s))
         object.__setattr__(self, 'max_rgbd_skew_ms', _optional_positive('max_rgbd_skew_ms', self.max_rgbd_skew_ms))
         if type(self.use_depth_correction) is not bool:
             raise ValueError('use_depth_correction must be boolean')
@@ -224,14 +268,26 @@ class ObservationConfig:
 
 @dataclass(frozen=True)
 class RobotTwistLimits:
-    """Twist speed limits read directly from the robot firmware."""
+    """Cartesian and joint speed/acceleration limits read from the robot firmware."""
     linear_m_s: float
     angular_deg_s: float
     source: str = 'robot_soft_limits:CARTESIAN_JOYSTICK'
+    joint_speed_limits_deg_s: tuple[float, ...] = (50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0)
+    joint_accel_limits_deg_s2: tuple[float, ...] | None = None
+    joint_limits_source: str = 'robot_soft_limits:ANGULAR_JOYSTICK'
 
     def __post_init__(self):
         object.__setattr__(self, 'linear_m_s', _require_positive('linear_m_s', self.linear_m_s))
         object.__setattr__(self, 'angular_deg_s', _require_positive('angular_deg_s', self.angular_deg_s))
+        js = tuple(_require_positive('joint_speed_limit', v) for v in self.joint_speed_limits_deg_s)
+        if len(js) != 7:
+            raise ValueError('joint_speed_limits_deg_s must have 7 values')
+        object.__setattr__(self, 'joint_speed_limits_deg_s', js)
+        if self.joint_accel_limits_deg_s2 is not None:
+            ja = tuple(_require_positive('joint_accel_limit', v) for v in self.joint_accel_limits_deg_s2)
+            if len(ja) != 7:
+                raise ValueError('joint_accel_limits_deg_s2 must have 7 values')
+            object.__setattr__(self, 'joint_accel_limits_deg_s2', ja)
 
 
 @dataclass(frozen=True)
@@ -263,17 +319,22 @@ def load_config(path=None):
     )
 
 
-def extract_robot_twist_limits(robot_config):
-    """Extract Cartesian twist speed limits from Kortex configuration dict.
+def _valid_seven(values):
+    return (isinstance(values, (list, tuple)) and len(values) == 7
+            and all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in values))
 
-    Prefers CARTESIAN_JOYSTICK soft limits (which govern SendTwistCommand),
-    falling back to hard_limits when soft limits are absent.
-    """
+
+def extract_robot_twist_limits(robot_config):
+    """Extract Cartesian and joint firmware limits from Kortex configuration dict."""
     soft_list = robot_config.get('soft_limits', {}).get('kinematic_limits_list', [])
-    row = next((r for r in soft_list if r.get('control_mode') == 'CARTESIAN_JOYSTICK'), None)
+    cart_row = next((r for r in soft_list if r.get('control_mode') == 'CARTESIAN_JOYSTICK'), None)
+    ang_row = next((r for r in soft_list if r.get('control_mode') == 'ANGULAR_JOYSTICK'), None)
+    hard_row = robot_config.get('hard_limits')
+
     source = 'robot_soft_limits:CARTESIAN_JOYSTICK'
+    row = cart_row
     if row is None:
-        row = robot_config.get('hard_limits')
+        row = hard_row
         source = 'robot_hard_limits'
     if not isinstance(row, dict):
         raise ValueError('Robot configuration contains neither CARTESIAN_JOYSTICK soft limits nor hard limits.')
@@ -281,18 +342,41 @@ def extract_robot_twist_limits(robot_config):
     angular = row.get('twist_angular')
     if linear is None or angular is None:
         raise ValueError(f'Missing twist_linear/twist_angular in {source}.')
-    return RobotTwistLimits(linear_m_s=float(linear), angular_deg_s=float(angular), source=source)
+
+    # Joint speed limits: prefer ANGULAR_JOYSTICK -> CARTESIAN_JOYSTICK -> hard_limits
+    joint_speeds = None
+    joint_source = 'default_fallback'
+    for cand, label in (
+        (ang_row, 'robot_soft_limits:ANGULAR_JOYSTICK'),
+        (cart_row, 'robot_soft_limits:CARTESIAN_JOYSTICK'),
+        (hard_row, 'robot_hard_limits'),
+    ):
+        if isinstance(cand, dict) and _valid_seven(cand.get('joint_speed_limits')):
+            joint_speeds = tuple(float(v) for v in cand['joint_speed_limits'])
+            joint_source = label
+            break
+    if joint_speeds is None:
+        joint_speeds = (50.0,) * 7
+
+    joint_accels = None
+    for cand in (ang_row, hard_row):
+        if isinstance(cand, dict) and _valid_seven(cand.get('joint_acceleration_limits')):
+            joint_accels = tuple(float(v) for v in cand['joint_acceleration_limits'])
+            break
+
+    return RobotTwistLimits(
+        linear_m_s=float(linear),
+        angular_deg_s=float(angular),
+        source=source,
+        joint_speed_limits_deg_s=joint_speeds,
+        joint_accel_limits_deg_s2=joint_accels,
+        joint_limits_source=joint_source,
+    )
 
 
 def resolve_control_limits(control_cfg, robot_limits=None):
-    """Combine optional software overrides with robot firmware twist limits.
-
-    When a software speed override is None, the robot firmware limit is used
-    directly. When a software override exceeds the robot firmware limit, the
-    effective cap is clamped to the robot firmware limit and recorded in the
-    returned summary so the operator always knows which limit is active.
-    """
-    from follow_core import ControlLimits
+    """Combine optional software overrides with robot firmware limits."""
+    from geometry_control import ControlLimits
 
     clamped = []
     if robot_limits is not None:
@@ -321,11 +405,30 @@ def resolve_control_limits(control_cfg, robot_limits=None):
         else:
             angular_deg = control_cfg.angular_speed_limit_deg_s
             angular_source = 'software_override'
+
+        fw_joint_speeds = robot_limits.joint_speed_limits_deg_s
+        if control_cfg.joint_speed_limit_deg_s is None:
+            joint_speeds = fw_joint_speeds
+            joint_source = robot_limits.joint_limits_source
+        else:
+            joint_speeds = tuple(min(control_cfg.joint_speed_limit_deg_s, v) for v in fw_joint_speeds)
+            if any(control_cfg.joint_speed_limit_deg_s > v for v in fw_joint_speeds):
+                clamped.append(
+                    f'joint_speed_limit_deg_s ({control_cfg.joint_speed_limit_deg_s:g}) exceeds '
+                    f'robot joint limit ({min(fw_joint_speeds):g}); clamped to robot limit')
+                joint_source = robot_limits.joint_limits_source
+            else:
+                joint_source = 'software_override'
+        joint_accels = robot_limits.joint_accel_limits_deg_s2
     else:
         linear = control_cfg.linear_speed_limit_m_s
         linear_source = 'software_override' if linear is not None else 'unbounded_offline'
         angular_deg = control_cfg.angular_speed_limit_deg_s
         angular_source = 'software_override' if angular_deg is not None else 'unbounded_offline'
+        joint_speeds = ((control_cfg.joint_speed_limit_deg_s,) * 7
+                        if control_cfg.joint_speed_limit_deg_s is not None else (50.0,) * 7)
+        joint_source = 'software_override' if control_cfg.joint_speed_limit_deg_s is not None else 'default_offline'
+        joint_accels = None
 
     limits = ControlLimits(
         position_gain=control_cfg.position_gain,
@@ -341,12 +444,15 @@ def resolve_control_limits(control_cfg, robot_limits=None):
         feedback_timeout_s=control_cfg.feedback_timeout_s,
         max_step_s=control_cfg.max_step_s,
         continuous_deadband=control_cfg.continuous_deadband,
+        joint_speed_limits_deg_s=joint_speeds,
+        joint_accel_limits_deg_s2=joint_accels,
     )
     summary = dict(
         robot_firmware_limits=asdict(robot_limits) if robot_limits is not None else None,
         software_overrides=dict(
             linear_speed_limit_m_s=control_cfg.linear_speed_limit_m_s,
             angular_speed_limit_deg_s=control_cfg.angular_speed_limit_deg_s,
+            joint_speed_limit_deg_s=control_cfg.joint_speed_limit_deg_s,
             linear_accel_limit_m_s2=control_cfg.linear_accel_limit_m_s2,
             angular_accel_limit_deg_s2=control_cfg.angular_accel_limit_deg_s2,
         ),
@@ -355,6 +461,8 @@ def resolve_control_limits(control_cfg, robot_limits=None):
             linear_speed_source=linear_source,
             angular_speed_deg_s=angular_deg,
             angular_speed_source=angular_source,
+            joint_speed_limits_deg_s=list(joint_speeds),
+            joint_speed_source=joint_source,
             linear_accel_m_s2=control_cfg.linear_accel_limit_m_s2,
             angular_accel_deg_s2=control_cfg.angular_accel_limit_deg_s2,
         ),

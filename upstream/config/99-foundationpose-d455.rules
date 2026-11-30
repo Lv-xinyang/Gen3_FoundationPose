@@ -1,2 +1,0 @@
-# Allow members of video to control this D455; do not grant access to other USB devices.
-SUBSYSTEM=="usb", ATTR{idVendor}=="8086", ATTR{idProduct}=="0b5c", MODE="0660", GROUP="video"

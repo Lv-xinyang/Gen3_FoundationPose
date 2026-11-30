@@ -10,7 +10,7 @@ import numpy as np
 from config import (DEFAULT_CONFIG_PATH, extract_robot_twist_limits,
                     load_config, resolve_control_limits)
 from diagnose_warning import local_connection
-from follow_core import inverse, rigid
+from geometry_control import invert_se3, validate_se3
 from platform_io import getwch, kbhit, launcher_hint, require_interactive, start_keyboard
 from preview_state import FeedbackHistory, PreviewState, sdk_pose
 from probe import ROOT, output_directory, robot_address, save_json
@@ -132,7 +132,7 @@ def run(args, cfg):
             tool = metadata.get('tool_configuration', {}).get('tool_transform')
             if not tool:
                 raise DiagnosticError('Current tool configuration is unavailable.')
-            mount = inverse(sdk_pose(tool, prefix='')) @ rigid(mount_config['T_E_C'])
+            mount = invert_se3(sdk_pose(tool, prefix='')) @ validate_se3(mount_config['T_E_C'])
             preview = PreviewState(mount, start_ns, cfg, control_limits,
                                    bounds_m=bounds_m, center_m=center_m)
             print('Authenticated (read-only preview). Start terminal B with:', flush=True)

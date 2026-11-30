@@ -1,8 +1,8 @@
-"""Pipelined RGB-D inference, tracking health monitoring, auto re-localization, and OpenCV display.
+"""Pipelined RGB-D inference, unified cold-start + auto re-localization, and OpenCV display.
 
 Live hotkeys (when --display is enabled):
-- R : Force LOST state and trigger automatic re-localization.
-- M : Freeze current frame and manually re-select the object outline without restarting.
+- R : Force LOST/SEARCHING state and trigger automatic re-localization.
+- M : Freeze current frame and manually select the object outline (fallback at any time).
 - Q / Esc : Quit cleanly.
 """
 from collections import deque
@@ -18,8 +18,8 @@ import torch
 from inference_device import DEVICE
 from live_pipeline import LivePipeline
 from object_detector import create_detector
-from relocalizer import PoseTrackerManager
-from tracking_monitor import TrackingMonitor
+from relocalizer import TrackingStateMachine
+from tracking_monitor import TrackingMonitor, project_cad_mask
 
 
 def replay_offset(frame_id, first_id, index, capture_fps):
@@ -41,43 +41,30 @@ def _sync_device():
         torch.cuda.synchronize()
 
 
-def _auto_detect_initial_frame(frames, detector, display=False):
-    """Scan incoming frames until a neural detector finds an initial object mask."""
-    title = 'FoundationPose auto-detecting object... (SPACE manual | Q quit)'
-    if display:
-        cv2.namedWindow(title)
-    try:
-        for frame in frames:
-            rgb, depth, k = frame[1], frame[2], frame[3]
-            cands = detector.detect(rgb, depth, k, max_candidates=1)
-            if cands:
-                return (*frame[:-1], cands[0].mask)
-            if display:
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                cv2.putText(bgr, 'Auto-detecting object... SPACE: manual select | Q: quit',
-                            (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-                cv2.imshow(title, bgr)
-                key = cv2.waitKey(1) & 255
-                if key in (13, 32):
-                    return frame
-                if key in (27, ord('q')):
-                    raise KeyboardInterrupt
-        raise RuntimeError('RGB-D input ended before an object was detected.')
-    finally:
-        if display:
-            cv2.destroyWindow(title)
+def _save_initial_snapshot(out, rgb, depth, k, mask):
+    cv2.imwrite(str(out / 'initial_rgb.png'), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    cv2.imwrite(str(out / 'initial_mask.png'), (np.asarray(mask) > 0).astype(np.uint8) * 255)
+    np.save(out / 'initial_depth_m.npy', depth)
+    np.savetxt(out / 'cam_K.txt', k)
 
 
-def run_live(args, frames, est, out, to_origin, bbox):
-    from run_portable import preview_live_frame, select_mask, validate_frame
+def run_vision_loop(args, frames, est, out, to_origin, bbox):
+    from run_vision import preview_live_frame, select_mask, validate_frame
     from Utils import draw_posed_3d_box, draw_xyz_axis
 
-    detector_mode = getattr(args, 'detector', 'auto')
+    detector_mode = getattr(args, 'detector', 'cad')
+    mesh_color = tuple(args.mesh_color) if getattr(args, 'mesh_color', None) else (235, 235, 235)
     detector = create_detector(
         detector_mode,
         object_diameter_m=float(est.diameter),
         model_path=getattr(args, 'detector_model', None),
         prompt=getattr(args, 'detector_prompt', None),
+        mesh_triangles=est.mesh_ori.triangles,
+        mesh_color=mesh_color,
+        estimator=est,
+        descriptor=getattr(args, 'descriptor', 'auto'),
+        descriptor_model=getattr(args, 'descriptor_model', None),
+        device=DEVICE,
     )
     box_to_object = np.linalg.inv(to_origin)
     monitor = TrackingMonitor(
@@ -86,7 +73,7 @@ def run_live(args, frames, est, out, to_origin, bbox):
         box_to_object,
         depth_tolerance_m=getattr(args, 'depth_tolerance_m', 0.03),
     )
-    tracker = PoseTrackerManager(
+    tracker = TrackingStateMachine(
         est,
         monitor,
         detector,
@@ -96,29 +83,42 @@ def run_live(args, frames, est, out, to_origin, bbox):
         lost_consecutive_frames=getattr(args, 'lost_frames', 4),
     )
 
+    manual_init = bool(getattr(args, 'manual_init', False))
+    auto_cold_start = (
+        detector is not None
+        and not detector.needs_initial_mask
+        and args.source != 'demo'
+        and not manual_init
+    )
+    initial_saved = False
+
     try:
-        if detector is not None and not detector.needs_initial_mask and args.source != 'demo':
-            first = _auto_detect_initial_frame(frames, detector, display=args.display)
+        if auto_cold_start:
+            first = next(frames)
+            initial_time = time.perf_counter()
+            validate_frame(*first[1:])
+            print(
+                f'Zero-shot auto cold-start active (detector={detector_mode}); '
+                'searching full frame for CAD target from any position/orientation...',
+                flush=True,
+            )
         else:
             first = preview_live_frame(frames) if args.preview else next(frames)
-        initial_time = time.perf_counter()
-        if first[-1] is None:
-            print('RGB-D frame received. Select the object outline, press Enter, and hold still until the box appears.', flush=True)
-            first = (*first[:-1], select_mask(first[1], first[2]))
-        validate_frame(*first[1:])
+            initial_time = time.perf_counter()
+            if first[-1] is None:
+                print('RGB-D frame received. Select the object outline, press Enter, and hold still until the box appears.', flush=True)
+                first = (*first[:-1], select_mask(first[1], first[2]))
+            validate_frame(*first[1:])
+            selected = first[-1] > 0
+            depth_ratio = np.count_nonzero(selected & (first[2] > 0)) / max(1, np.count_nonzero(selected))
+            print(f'Initial object mask: {depth_ratio:.1%} valid depth; detector={detector_mode}.', flush=True)
+            if depth_ratio < 0.2:
+                print('WARNING: Most of the selected object has no depth. If the box is wrong, press M to reselect.', flush=True)
+            _save_initial_snapshot(out, first[1], first[2], first[3], first[-1])
+            initial_saved = True
     except BaseException:
         frames.close()
         raise
-
-    selected = first[-1] > 0
-    depth_ratio = np.count_nonzero(selected & (first[2] > 0)) / max(1, np.count_nonzero(selected))
-    print(f'Initial object mask: {depth_ratio:.1%} valid depth; auto-relocalize detector={detector_mode}.', flush=True)
-    if depth_ratio < 0.2:
-        print('WARNING: Most of the selected object has no depth. If the box is wrong, press M to reselect.', flush=True)
-    cv2.imwrite(str(out / 'initial_rgb.png'), cv2.cvtColor(first[1], cv2.COLOR_RGB2BGR))
-    cv2.imwrite(str(out / 'initial_mask.png'), first[-1].astype(np.uint8) * 255)
-    np.save(out / 'initial_depth_m.npy', first[2])
-    np.savetxt(out / 'cam_K.txt', first[3])
 
     registered = threading.Event()
     stop_replay = threading.Event()
@@ -152,47 +152,63 @@ def run_live(args, frames, est, out, to_origin, bbox):
                  if getattr(args, 'publish_pose', False) else None)
 
     def infer(frame):
-        nonlocal count, last_logged_state
+        nonlocal count, last_logged_state, initial_saved
         frame_id, rgb, depth, k, mask = frame
         validate_frame(rgb, depth, k, mask)
 
         with command_lock:
-            manual_init = pending_commands['manual_init']
+            manual_req = pending_commands['manual_init']
             pending_commands['manual_init'] = None
             force_lost = pending_commands['force_lost']
             pending_commands['force_lost'] = False
 
         start = time.perf_counter()
-        if count == 0:
+        if count == 0 and mask is not None:
             step = tracker.initialize(rgb, depth, k, mask)
             stage = 'register'
-        elif manual_init is not None:
-            m_rgb, m_depth, m_k, m_mask = manual_init
+        elif manual_req is not None:
+            m_rgb, m_depth, m_k, m_mask = manual_req
             step = tracker.initialize(m_rgb, m_depth, m_k, m_mask)
+            if not initial_saved:
+                _save_initial_snapshot(out, m_rgb, m_depth, m_k, m_mask)
+                initial_saved = True
             stage = 'register'
         else:
             if force_lost:
                 tracker.force_lost('USER_RESET')
             step = tracker.step(rgb, depth, k)
-            stage = 'track' if step.state == 'TRACKING' else step.state.lower()
+            if step.state == 'TRACKING':
+                stage = 'register' if step.relocalized and not initial_saved else 'track'
+            elif not tracker.has_locked:
+                stage = 'searching'
+            else:
+                stage = step.state.lower()
         _sync_device()
         elapsed = time.perf_counter() - start
 
-        if step.state != last_logged_state:
+        display_state = 'SEARCHING' if (step.state == 'LOST' and not tracker.has_locked) else step.state
+        if display_state != last_logged_state:
             extra = f' via {step.reloc_method}' if step.reloc_method else ''
-            print(f'[Vision] {last_logged_state or "INIT"} -> {step.state} ({step.reason}{extra})', flush=True)
-            last_logged_state = step.state
+            print(f'[Vision] {last_logged_state or "INIT"} -> {display_state} ({step.reason}{extra})', flush=True)
+            last_logged_state = display_state
 
         if step.state == 'TRACKING' and step.pose is not None:
+            if not initial_saved:
+                cad_mask = project_cad_mask(step.pose, k, (rgb.shape[1], rgb.shape[0]), monitor.triangles)
+                _save_initial_snapshot(out, rgb, depth, k, cad_mask)
+                initial_saved = True
             np.savetxt(out / 'ob_in_cam' / f'{frame_id}.txt', step.pose)
             if publisher:
-                publisher.publish(frame, step.pose, 'register' if count == 0 else 'track', health=step.health)
+                if step.relocalized:
+                    publisher.reset_depth_offset()
+                publisher.publish(frame, step.pose, stage, health=step.health)
         else:
             if publisher:
-                publisher.publish_lost(frame, step.reason, health=step.health)
+                lost_reason = f'SEARCHING:{step.reason}' if not tracker.has_locked else step.reason
+                publisher.publish_lost(frame, lost_reason, health=step.health)
 
         writer.writerow(dict(
-            frame=frame_id, stage=stage, state=step.state,
+            frame=frame_id, stage=stage, state=display_state,
             reason=step.reason, inference_seconds=f'{elapsed:.6f}',
         ))
         stream.flush()
@@ -227,8 +243,9 @@ def run_live(args, frames, est, out, to_origin, bbox):
                     for cand in step.candidates:
                         x0, y0, x1, y1 = cand.bbox_xyxy
                         cv2.rectangle(vis, (x0, y0), (x1, y1), (255, 220, 0), 2)
-                        cv2.putText(vis, f'cand {cand.score:.2f} {cand.median_depth_m:.2f}m',
-                                    (x0, max(16, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 220, 0), 1)
+                        tpl = f' cad={cand.template_score:.2f}' if cand.template_score is not None else ''
+                        cv2.putText(vis, f'{cand.source} {cand.score:.2f}{tpl} {cand.median_depth_m:.2f}m',
+                                    (x0, max(16, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1)
                 if args.save_frames:
                     cv2.imwrite(str(out / 'track_vis' / f'{frame_id}.png'), vis)
 
@@ -241,7 +258,9 @@ def run_live(args, frames, est, out, to_origin, bbox):
                         raw = pipeline.frames.wait(0, timeout=0)
                         if raw is not None:
                             display = cv2.cvtColor(raw[1].value[1], cv2.COLOR_RGB2BGR)
-                        text, color = 'Initializing pose; keep object still', (0, 255, 255)
+                        text = ('Searching CAD target (auto cold-start)... | M: manual | Q: quit'
+                                if auto_cold_start else 'Initializing pose; keep object still')
+                        color = (0, 255, 255)
                     else:
                         step = latest.value
                         age = (now - latest.sample.captured_at) * 1000.0
@@ -251,13 +270,16 @@ def run_live(args, frames, est, out, to_origin, bbox):
                                     f'depth {inlier:.0f}% | R:reloc M:select Q:quit')
                             color = (0, 220, 255) if step.degraded else (0, 255, 0)
                         elif step.state == 'CONFIRMING':
-                            text = f'CONFIRMING re-lock ({step.reloc_method or "track"})...'
+                            text = f'CONFIRMING lock ({step.reloc_method or "track"})...'
+                            color = (0, 220, 255)
+                        elif not tracker.has_locked:
+                            text = f'SEARCHING CAD ({step.reason}) | place target anywhere | M: manual | Q: quit'
                             color = (0, 220, 255)
                         else:
                             text = f'LOST ({step.reason}) - searching... | M: manual select | Q: quit'
                             color = (0, 60, 255)
                     cv2.rectangle(display, (0, 0), (display.shape[1], 30), (0, 0, 0), -1)
-                    cv2.putText(display, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.46, color, 1, cv2.LINE_AA)
+                    cv2.putText(display, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
                     cv2.imshow(window_title, display)
                     display_times.append(time.perf_counter())
                 display_deadline += 1.0 / args.target_fps
@@ -272,9 +294,9 @@ def run_live(args, frames, est, out, to_origin, bbox):
                     with command_lock:
                         pending_commands['force_lost'] = True
                     print('[Vision] Manual auto-relocalization requested (R).', flush=True)
-                if key in (ord('m'), ord('M')) and latest is not None:
+                if key in (ord('m'), ord('M')):
                     raw = pipeline.frames.wait(0, timeout=0)
-                    snap = raw[1].value if raw is not None else latest.sample.value
+                    snap = raw[1].value if raw is not None else (latest.sample.value if latest is not None else first)
                     try:
                         new_mask = select_mask(snap[1], snap[2])
                         with command_lock:
@@ -285,7 +307,12 @@ def run_live(args, frames, est, out, to_origin, bbox):
 
             if now >= report_at:
                 ui_fps = (len(display_times) - 1) / (display_times[-1] - display_times[0]) if len(display_times) > 1 else 0.0
-                state_txt = latest.value.state if latest is not None else 'INIT'
+                if latest is None:
+                    state_txt = 'SEARCHING' if auto_cold_start else 'INIT'
+                elif latest.value.state == 'LOST' and not tracker.has_locked:
+                    state_txt = 'SEARCHING'
+                else:
+                    state_txt = latest.value.state
                 print(f'state={state_txt} capture={stats.get("capture_fps", 0):.1f} '
                       f'pose={stats.get("pose_fps", 0):.1f} display={ui_fps:.1f} FPS; '
                       f'processed={stats.get("processed", 0)} dropped={stats.get("dropped", 0)}', flush=True)
@@ -312,6 +339,8 @@ def run_live(args, frames, est, out, to_origin, bbox):
         stats.update(
             target_fps=args.target_fps,
             display_enabled=args.display,
+            auto_cold_start=auto_cold_start,
+            detector_mode=detector_mode,
             discarded_total=stats['captured'] - stats['processed'],
             display_fps=display_fps,
             tracking_latency_ms_median=float(np.median(ages) * 1000.0) if ages else None,

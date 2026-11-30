@@ -118,19 +118,15 @@ def interactive_console():
 
 
 def require_interactive(parser, controls):
-    """Stop with a platform-appropriate hint when keys cannot be read."""
+    """Stop with a helpful hint when keys cannot be read."""
     if interactive_console():
         return
     parser.error(f'{controls} controls need an interactive terminal on stdin; '
-                 f'run this from a real terminal, for example "{launcher_hint("follow-demo")}". '
+                 f'run this from a real terminal, for example "{launcher_hint("follow")}". '
                  'Redirected, piped or background runs cannot read keys.')
 
 
 def launcher_hint(mode, *run_args):
     """Command an operator should type in a second terminal of this project."""
-    if WINDOWS:
-        inner = ', '.join(repr(argument) for argument in run_args)
-        suffix = f' -RunArgs @({inner})' if inner else ''
-        return f'.\\run_gen3.ps1 {mode}{suffix}'
     suffix = ''.join(f' {argument}' for argument in run_args)
-    return f'python run_linux.py {mode}{suffix}'
+    return f'python3 run_linux.py {mode}{suffix}'

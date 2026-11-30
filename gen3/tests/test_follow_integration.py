@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'gen3'), str(ROOT / 'upstream')]
 from local_json import LatestSnapshot, open_snapshot, read_snapshot, write_snapshot
 from pose_output import normalize_pose, PosePublisher
-from follow_core import rigid
-from follow_offline import simulate
+from geometry_control import validate_se3
+from offline_sim import simulate
 from read_state import detailed_error
 import test_follow_demo as demo_cases
 
@@ -129,9 +129,9 @@ class PoseBoundaryTests(unittest.TestCase):
         fixture = json.loads((Path(__file__).parent / 'fixtures/rotation_drift.json').read_text(encoding='utf-8'))
         pose = np.array(fixture['T_C_O'])
         with self.assertRaises(ValueError):
-            rigid(pose)
+            validate_se3(pose)
         corrected = normalize_pose(pose)
-        rigid(corrected)
+        validate_se3(corrected)
         np.testing.assert_array_equal(corrected[:3, 3], pose[:3, 3])
         expected_rotation = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
         np.testing.assert_allclose(corrected[:3, :3], expected_rotation, atol=1e-12)

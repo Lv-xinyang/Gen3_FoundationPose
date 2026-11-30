@@ -1,10 +1,8 @@
-"""Follow geometry and Cartesian velocity controller (no network or robot I/O).
+"""SE(3) follow geometry and Cartesian velocity shaping (no network or robot I/O).
 
 Conventions:
 - T_A_B maps column vectors from frame B into frame A.
 - Internal units are metres and radians.
-- Kortex TwistCommand angular velocities are converted to degrees/second only
-  at message-encoding time (CARTESIAN_REFERENCE_FRAME_BASE).
 """
 from dataclasses import dataclass
 from itertools import product
@@ -16,7 +14,7 @@ from scipy.spatial.transform import Rotation
 from third_party.moveit_pose_tracking import pose_error
 
 
-def rigid(value, name='transform'):
+def validate_se3(value, name='transform'):
     matrix = np.array(value, dtype=np.float64, copy=True)
     if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
         raise ValueError(f'{name}: expected finite 4x4 matrix')
@@ -31,34 +29,34 @@ def rigid(value, name='transform'):
     return matrix
 
 
-def inverse(transform):
-    matrix = rigid(transform)
+def invert_se3(transform):
+    matrix = validate_se3(transform)
     result = np.eye(4)
     result[:3, :3] = matrix[:3, :3].T
     result[:3, 3] = -result[:3, :3] @ matrix[:3, 3]
     return result
 
 
-def part_in_base(T_B_G_at_image, T_G_C, T_C_O, T_O_P):
+def object_pose_in_base(T_B_G_at_image, T_G_C, T_C_O, T_O_P):
     """Map part center P into robot base frame B using TCP pose at image time."""
-    return (rigid(T_B_G_at_image, 'T_B_G_at_image') @ rigid(T_G_C, 'T_G_C') @
-            rigid(T_C_O, 'T_C_O') @ rigid(T_O_P, 'T_O_P'))
+    return (validate_se3(T_B_G_at_image, 'T_B_G_at_image') @ validate_se3(T_G_C, 'T_G_C') @
+            validate_se3(T_C_O, 'T_C_O') @ validate_se3(T_O_P, 'T_O_P'))
 
 
-def teach_offset(T_B_P_initial, T_B_G_initial):
+def compute_relative_offset(T_B_P_initial, T_B_G_initial):
     """Record fixed relative transform from part center P to TCP G."""
-    return inverse(T_B_P_initial) @ rigid(T_B_G_initial)
+    return invert_se3(T_B_P_initial) @ validate_se3(T_B_G_initial)
 
 
-def follow_target(T_B_P, T_P_G_des):
+def compute_6dof_target(T_B_P, T_P_G_des):
     """Desired 6D TCP pose preserving taught relative pose to part center."""
-    return rigid(T_B_P, 'T_B_P') @ rigid(T_P_G_des, 'T_P_G_des')
+    return validate_se3(T_B_P, 'T_B_P') @ validate_se3(T_P_G_des, 'T_P_G_des')
 
 
-def position_follow_target(T_B_P, T_B_P_reference, T_B_G_reference):
+def compute_position_target(T_B_P, T_B_P_reference, T_B_G_reference):
     """Follow only part center translation in base frame; keep taught TCP orientation."""
-    part, reference = rigid(T_B_P), rigid(T_B_P_reference)
-    target = rigid(T_B_G_reference)
+    part, reference = validate_se3(T_B_P), validate_se3(T_B_P_reference)
+    target = validate_se3(T_B_G_reference)
     target[:3, 3] += part[:3, 3] - reference[:3, 3]
     return target
 
@@ -74,7 +72,7 @@ def box_corners(bounds):
 def camera_geometry(T_C_O, T_O_P, bounds, K, image_size, margin_px=0, *,
                     use_pixel_edges=False, min_visible_box_fraction=1.0):
     """Project CAD bounding box and center into camera image coordinates."""
-    pose, center_transform = rigid(T_C_O), rigid(T_O_P)
+    pose, center_transform = validate_se3(T_C_O), validate_se3(T_O_P)
     corners = box_corners(bounds) @ pose[:3, :3].T + pose[:3, 3]
     center = (pose @ center_transform)[:3, 3]
     K = np.asarray(K, dtype=float)
@@ -117,13 +115,7 @@ def camera_geometry(T_C_O, T_O_P, bounds, K, image_size, margin_px=0, *,
 
 @dataclass(frozen=True)
 class ControlLimits:
-    """Resolved runtime parameters for VelocityController.
-
-    Speed and acceleration fields accept None (no software cap applied).
-    When connected to a real Gen3 robot, `resolve_control_limits()` populates
-    speed caps from the robot's firmware soft_limits unless the user explicitly
-    configured a lower software limit.
-    """
+    """Resolved runtime limits for Cartesian velocity shaping and 7-DOF QP-IK."""
     position_gain: float = 3.0
     rotation_gain: float = 2.0
     linear_speed_m_s: float | None = None
@@ -136,6 +128,8 @@ class ControlLimits:
     feedback_timeout_s: float = 0.2
     max_step_s: float = 0.2
     continuous_deadband: bool = True
+    joint_speed_limits_deg_s: tuple[float, ...] = (50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0)
+    joint_accel_limits_deg_s2: tuple[float, ...] | None = None
 
     def __post_init__(self):
         if type(self.continuous_deadband) is not bool:
@@ -154,6 +148,13 @@ class ControlLimits:
             value = getattr(self, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
                 raise ValueError(f'Invalid control setting {name}: {value!r}')
+        if (len(self.joint_speed_limits_deg_s) != 7
+                or any(not math.isfinite(v) or v <= 0 for v in self.joint_speed_limits_deg_s)):
+            raise ValueError('joint_speed_limits_deg_s must be 7 positive finite values')
+        if self.joint_accel_limits_deg_s2 is not None:
+            if (len(self.joint_accel_limits_deg_s2) != 7
+                    or any(not math.isfinite(v) or v <= 0 for v in self.joint_accel_limits_deg_s2)):
+                raise ValueError('joint_accel_limits_deg_s2 must be 7 positive finite values')
 
 
 def _cap(vector, maximum):
@@ -178,11 +179,8 @@ class VelocityDecision:
 
 
 class VelocityController:
-    """Minimal proportional Cartesian velocity controller.
+    """Proportional + optional feedforward Cartesian velocity controller with bumpless ramping."""
 
-    Computes BASE-frame linear and angular velocities from pose error, with
-    optional deadband, optional speed cap, and optional acceleration ramp.
-    """
     def __init__(self, limits=None):
         self.limits = limits or ControlLimits()
         self._blocked = 'not_reset'
@@ -192,14 +190,35 @@ class VelocityController:
         self._linear = np.zeros(3)
         self._angular = np.zeros(3)
 
-    def reset(self, now):
+    def reset(self, now, *, initial_linear_m_s=None, initial_angular_rad_s=None):
         if not math.isfinite(now) or now < 0:
             raise ValueError('reset requires a nonnegative monotonic time')
         self._last_tick = now
         self._last_observation = self._last_feedback = None
-        self._linear = np.zeros(3)
-        self._angular = np.zeros(3)
+        self._linear = np.zeros(3) if initial_linear_m_s is None else np.array(initial_linear_m_s, dtype=float)
+        self._angular = np.zeros(3) if initial_angular_rad_s is None else np.array(initial_angular_rad_s, dtype=float)
         self._blocked = None
+
+    def anchor_velocity(self, linear_m_s, angular_rad_s):
+        """Anchor internal ramp state to actual achieved velocity (anti-windup)."""
+        self._linear = np.array(linear_m_s, dtype=float)
+        self._angular = np.array(angular_rad_s, dtype=float)
+
+    def decelerate_to_zero(self, dt):
+        """Smoothly ramp current Cartesian velocity toward zero within acceleration limits."""
+        if self.limits.linear_accel_m_s2 is not None and dt > 0:
+            self._linear += _cap(-self._linear, self.limits.linear_accel_m_s2 * dt)
+            if float(np.linalg.norm(self._linear)) < 1e-4:
+                self._linear[:] = 0.0
+        else:
+            self._linear[:] = 0.0
+        if self.limits.angular_accel_rad_s2 is not None and dt > 0:
+            self._angular += _cap(-self._angular, self.limits.angular_accel_rad_s2 * dt)
+            if float(np.linalg.norm(self._angular)) < 1e-4:
+                self._angular[:] = 0.0
+        else:
+            self._angular[:] = 0.0
+        return self._linear.copy(), self._angular.copy()
 
     def _stop(self, reason):
         self._blocked = reason
@@ -207,7 +226,18 @@ class VelocityController:
         self._angular = np.zeros(3)
         return VelocityDecision(self._linear.copy(), self._angular.copy(), True, reason)
 
-    def step(self, desired, current, *, observation_at, feedback_at, now, observation_valid=True):
+    def step(
+        self,
+        desired,
+        current,
+        *,
+        observation_at,
+        feedback_at,
+        now,
+        observation_valid=True,
+        feedforward_linear_m_s=None,
+        feedforward_angular_rad_s=None,
+    ):
         if self._blocked:
             return self._stop(self._blocked)
         if observation_valid is not True:
@@ -227,10 +257,14 @@ class VelocityController:
         if dt <= 0 or dt > self.limits.max_step_s:
             return self._stop('invalid_loop_interval')
         try:
-            position_error, rotation_error = pose_error(rigid(desired), rigid(current))
+            position_error, rotation_error = pose_error(validate_se3(desired), validate_se3(current))
             with np.errstate(over='raise', invalid='raise'):
                 linear = position_error * self.limits.position_gain
                 angular = rotation_error * self.limits.rotation_gain
+                if feedforward_linear_m_s is not None:
+                    linear = linear + np.asarray(feedforward_linear_m_s, dtype=float)
+                if feedforward_angular_rad_s is not None:
+                    angular = angular + np.asarray(feedforward_angular_rad_s, dtype=float)
             if not np.isfinite(linear).all() or not np.isfinite(angular).all():
                 return self._stop('invalid_pose')
         except (ValueError, FloatingPointError):
@@ -265,29 +299,3 @@ class VelocityController:
 
         self._last_tick, self._last_observation, self._last_feedback = now, observation_at, feedback_at
         return VelocityDecision(self._linear.copy(), self._angular.copy(), False, 'ok')
-
-
-def kortex_twist_message(decision, limits=None):
-    """Encode a VelocityDecision into a Kortex Base_pb2.TwistCommand (BASE frame).
-
-    Kortex angular velocity units are degrees/second (internal math uses rad/s).
-    """
-    from kortex_api.autogen.messages import Base_pb2
-    if decision.stop_requested:
-        raise ValueError('Stop requests cannot be encoded as twist motion commands')
-    linear = np.asarray(decision.linear_m_s, dtype=float)
-    angular = np.asarray(decision.angular_rad_s, dtype=float)
-    if linear.shape != (3,) or angular.shape != (3,) or not np.isfinite(linear).all() or not np.isfinite(angular).all():
-        raise ValueError('Invalid non-finite velocity vector')
-    if limits is not None:
-        if limits.linear_speed_m_s is not None and np.linalg.norm(linear) > limits.linear_speed_m_s + 1e-12:
-            raise ValueError('Linear velocity exceeds effective limit')
-        if limits.angular_speed_rad_s is not None and np.linalg.norm(angular) > limits.angular_speed_rad_s + 1e-12:
-            raise ValueError('Angular velocity exceeds effective limit')
-    command = Base_pb2.TwistCommand()
-    command.reference_frame = Base_pb2.CARTESIAN_REFERENCE_FRAME_BASE
-    for axis, value in zip('xyz', linear):
-        setattr(command.twist, f'linear_{axis}', float(value))
-    for axis, value in zip('xyz', np.rad2deg(angular)):
-        setattr(command.twist, f'angular_{axis}', float(value))
-    return command

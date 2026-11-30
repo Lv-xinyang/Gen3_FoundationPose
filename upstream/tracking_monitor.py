@@ -100,6 +100,9 @@ class TrackingMonitor:
             cad_hits=0,
             depth_valid_fraction=0.0,
             depth_inlier_fraction=0.0,
+            occluded_fraction=0.0,
+            behind_fraction=0.0,
+            partially_occluded=False,
             median_depth_error_m=None,
             roi_px=None,
         )
@@ -187,14 +190,22 @@ class TrackingMonitor:
             result['reason'] = 'INSUFFICIENT_VALID_DEPTH'
             return result
 
-        errors = np.abs(measured[valid] - pred_hit[valid])
+        signed_err = measured[valid] - pred_hit[valid]
+        errors = np.abs(signed_err)
         inlier_fraction = float((errors <= self.depth_tolerance_m).mean())
+        occluded_fraction = float((signed_err < -self.depth_tolerance_m).mean())
+        behind_fraction = float((signed_err > self.depth_tolerance_m).mean())
         result['depth_inlier_fraction'] = inlier_fraction
+        result['occluded_fraction'] = occluded_fraction
+        result['behind_fraction'] = behind_fraction
+        result['partially_occluded'] = bool(
+            occluded_fraction >= 0.25 and inlier_fraction >= self.min_depth_inlier_fraction
+        )
         result['median_depth_error_m'] = float(np.median(errors))
         if inlier_fraction < self.min_depth_inlier_fraction:
-            result['reason'] = 'DEPTH_MISMATCH'
+            result['reason'] = 'OCCLUDED' if occluded_fraction >= 0.50 else 'DEPTH_MISMATCH'
             return result
 
         result['passed'] = True
-        result['reason'] = 'OK'
+        result['reason'] = 'PARTIALLY_OCCLUDED' if result['partially_occluded'] else 'OK'
         return result

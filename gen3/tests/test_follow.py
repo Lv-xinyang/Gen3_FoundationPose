@@ -10,11 +10,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from follow_core import (ControlLimits, VelocityController, VelocityDecision,
-                         camera_geometry, follow_target, inverse,
-                         kortex_twist_message, part_in_base, rigid,
-                         teach_offset)
-from follow_check import synthetic_preview, verify_sources
+from geometry_control import (ControlLimits, VelocityController, VelocityDecision,
+                              camera_geometry, compute_6dof_target,
+                              compute_relative_offset, invert_se3,
+                              object_pose_in_base, validate_se3)
+from kinematics import kortex_joint_speeds_message
 from third_party.moveit_pose_tracking import pose_error
 
 
@@ -27,8 +27,8 @@ def transform(translation=(0, 0, 0), rotvec=(0, 0, 0)):
 
 class GeometryTests(unittest.TestCase):
     def test_transform_direction_and_rotating_cad_center(self):
-        result = part_in_base(transform((1, 0, 0)), transform(rotvec=(0, 0, math.pi / 2)),
-                              transform((.2, 0, .6)), transform((.09, .07, .019)))
+        result = object_pose_in_base(transform((1, 0, 0)), transform(rotvec=(0, 0, math.pi / 2)),
+                                     transform((.2, 0, .6)), transform((.09, .07, .019)))
         np.testing.assert_allclose(result[:3, 3], [.93, .29, .619], atol=1e-12)
 
     def test_eye_in_hand_cancels_camera_ego_motion(self):
@@ -36,25 +36,25 @@ class GeometryTests(unittest.TestCase):
         mount = transform((0, .05, -.12), (0, 0, math.pi))
         center = transform((.09, .07, .019))
         for tcp in (transform(), transform((.1, -.05, .03), (.3, -.2, .5))):
-            observation = inverse(mount) @ inverse(tcp) @ stationary_part @ inverse(center)
-            recovered = part_in_base(tcp, mount, observation, center)
+            observation = invert_se3(mount) @ invert_se3(tcp) @ stationary_part @ invert_se3(center)
+            recovered = object_pose_in_base(tcp, mount, observation, center)
             np.testing.assert_allclose(recovered, stationary_part, atol=1e-12)
 
     def test_fixed_offset_preserved_after_part_rotation_and_translation(self):
         initial_part = transform((.3, 0, .6), (.2, .1, .3))
         initial_tcp = transform((.1, 0, .3), (.1, .4, -.1))
-        offset = teach_offset(initial_part, initial_tcp)
-        np.testing.assert_allclose(follow_target(initial_part, offset), initial_tcp, atol=1e-12)
+        offset = compute_relative_offset(initial_part, initial_tcp)
+        np.testing.assert_allclose(compute_6dof_target(initial_part, offset), initial_tcp, atol=1e-12)
         new_part = transform((.35, .02, .65), (.1, math.pi / 2, .3))
-        np.testing.assert_allclose(inverse(new_part) @ follow_target(new_part, offset), offset, atol=1e-12)
+        np.testing.assert_allclose(invert_se3(new_part) @ compute_6dof_target(new_part, offset), offset, atol=1e-12)
 
-    def test_rigid_rejects_nan_reflection_scale_and_bottom_row(self):
+    def test_validate_se3_rejects_nan_reflection_scale_and_bottom_row(self):
         for bad in (np.full((4, 4), np.nan), np.diag([-1., 1, 1, 1]),
                     np.diag([1.1, 1, 1, 1]), np.diag([1., 1, 1, 2])):
             with self.assertRaises(ValueError):
-                rigid(bad)
+                validate_se3(bad)
         rounded = transform(rotvec=(.3, -.2, .4)).astype(np.float32)
-        np.testing.assert_allclose(rigid(rounded)[:3, :3].T @ rigid(rounded)[:3, :3], np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(validate_se3(rounded)[:3, :3].T @ validate_se3(rounded)[:3, :3], np.eye(3), atol=1e-12)
 
     def test_rotation_shortest_path_at_euler_wrap_and_in_base_frame(self):
         desired = transform(rotvec=(0, 0, math.radians(-179)))
@@ -151,9 +151,9 @@ class VelocityTests(unittest.TestCase):
     def test_bad_matrix_does_not_produce_command(self):
         self.target[0, 0] = np.nan
         decision = self.step()
+        self.assertTrue(decision.stop_requested)
         self.assertEqual(decision.reason, 'invalid_pose')
-        with self.assertRaises(ValueError):
-            kortex_twist_message(decision)
+        np.testing.assert_array_equal(decision.linear_m_s, [0, 0, 0])
 
     def test_invalid_settings_rejected(self):
         for name, value in (('position_gain', float('nan')), ('linear_speed_m_s', 0),
@@ -161,17 +161,12 @@ class VelocityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replace(ControlLimits(), **{name: value})
 
-    def test_sdk_conversion_base_frame_and_no_network(self):
-        from kortex_api.autogen.messages import Base_pb2
-        decision = VelocityDecision(np.array([.01, 0, 0]), np.array([0, 0, math.radians(5)]), False, 'ok')
+    def test_sdk_joint_speeds_conversion_and_no_network(self):
         with patch.object(socket, 'socket', side_effect=AssertionError('Network forbidden')):
-            command = kortex_twist_message(decision, self.limits)
-            fixture = synthetic_preview()
-        self.assertEqual(command.reference_frame, Base_pb2.CARTESIAN_REFERENCE_FRAME_BASE)
-        self.assertAlmostEqual(command.twist.angular_z, 5.0)
-        self.assertAlmostEqual(command.twist.linear_x, 0.01)
-        np.testing.assert_allclose(fixture['target_TCP_translation_m'], [0.01, 0, 0], atol=1e-12)
-        self.assertEqual(len(verify_sources()), 4)
+            msg = kortex_joint_speeds_message([0.0, 5.0, 0.0, -5.0, 0.0, 0.0, 10.0], (50.0,) * 7)
+        self.assertEqual(len(msg.joint_speeds), 7)
+        self.assertAlmostEqual(msg.joint_speeds[1].value, 5.0)
+        self.assertAlmostEqual(msg.joint_speeds[6].value, 10.0)
 
 
 if __name__ == '__main__':

@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 from config import extract_robot_twist_limits
-from follow_core import pose_error
+from geometry_control import pose_error
 from preview_state import sdk_pose
 from read_state import DiagnosticError, fault_summary, safe_error
 
@@ -58,10 +58,6 @@ class TrialPlan:
         if self.speed_mm_s is None:
             return robot_limits.linear_m_s
         return min(self.speed_mm_s / 1000.0, robot_limits.linear_m_s)
-
-
-def joint_delta(a, b):
-    return (np.asarray(a) - np.asarray(b) + 180.0) % 360.0 - 180.0
 
 
 def check_feedback(sample, now, *, feedback_timeout_s=0.2):

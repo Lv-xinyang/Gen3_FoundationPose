@@ -67,7 +67,7 @@ class Adapter:
     def open(self):
         try:
             for name in ('color_stream', 'depth_stream'):
-                (self.out / name).mkdir()
+                (self.out / name).mkdir(exist_ok=True)
             self.cap = cv2.VideoCapture()
             if not self.cap.open(f'rtsp://{self.args.ip}/color', cv2.CAP_FFMPEG, [
                     cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, READ_TIMEOUT_MS,
@@ -85,6 +85,13 @@ class Adapter:
         except BaseException:
             self.close()
             raise
+
+    def reopen(self):
+        """Close and reopen both RTSP readers after a transient camera/network dropout."""
+        self.close()
+        self.color = self.depth = self.cap = None
+        self.previous = (0, 0)
+        self.open()
 
     def close(self):
         for worker in (self.color, self.depth):
@@ -243,12 +250,30 @@ def run(args):
             pass
 
     def acquire():
+        consecutive_reconnects = 0
+        max_reconnects = 5
         try:
             with (out / 'pairs.jsonl').open('w', encoding='utf-8') as log:
                 while not stop.is_set():
-                    packet = adapter.next(stop)
+                    try:
+                        packet = adapter.next(stop)
+                    except (RuntimeError, TimeoutError) as exc:
+                        if not args.serve or stop.is_set() or consecutive_reconnects >= max_reconnects:
+                            raise
+                        consecutive_reconnects += 1
+                        # Clear live packet so HTTP /frame returns 503 (never publishes stale frames)
+                        with condition:
+                            state['packet'] = None
+                            condition.notify_all()
+                        print(f'RGB-D transient drop ({type(exc).__name__}: {exc}); '
+                              f'reconnecting RTSP ({consecutive_reconnects}/{max_reconnects})...', flush=True)
+                        if stop.wait(0.5):
+                            break
+                        adapter.reopen()
+                        continue
                     if packet is None:
                         break
+                    consecutive_reconnects = 0
                     entry = packet['metadata']
                     accepted_ns.append(time.monotonic_ns())
                     # Bounded statistics; full timing records are written sequentially.
