@@ -224,6 +224,16 @@ def main():
                         help='CAD template visual descriptor for --detector cad/sam: auto (cached DINOv2 else shape), dinov2 (CNOS ViT), or shape (offline geometric).')
     parser.add_argument('--descriptor-model', type=Path, default=None, help='Optional local DINOv2 hub directory or TorchScript weights path.')
     parser.add_argument('--manual-init', action='store_true', help='Force manual first-frame outline selection instead of zero-shot auto cold-start.')
+    parser.add_argument('--mask-tracker', choices=['none', 'sam2'], default='none',
+                        help='Independent 2D streaming mask tracker for continuous 2D-IoU anti-hijacking (none or sam2).')
+    parser.add_argument('--sam2-model', type=Path, default=None,
+                        help='SAM2 checkpoint path when --mask-tracker sam2 (default: sam2.1_t.pt).')
+    parser.add_argument('--sam2-config', default=None,
+                        help='Optional Hydra config name when using Meta official sam2 streaming predictor.')
+    parser.add_argument('--mask-gate-interval', type=int, default=1,
+                        help='Run SAM2 2D-IoU anti-hijacking check every N tracking frames (default: 1).')
+    parser.add_argument('--mask-iou-threshold', type=float, default=0.35,
+                        help='Minimum 2D mask IoU between projected CAD silhouette and SAM2 mask before hijack break.')
     parser.add_argument('--lost-frames', type=int, default=4, help='Consecutive bad frames before entering LOST state.')
     parser.add_argument('--depth-tolerance-m', type=float, default=0.03, help='CAD surface-to-depth consistency tolerance in metres.')
     parser.add_argument('--output', type=Path, help='Must not already exist.')
@@ -244,8 +254,8 @@ def main():
         parser.error('Depth limits must be finite and satisfy 0 <= min-depth < max-depth.')
     if not np.isfinite(args.target_fps) or not np.isfinite(args.capture_fps) or args.target_fps <= 0 or args.capture_fps < 0:
         parser.error('Target FPS must be positive and replay FPS nonnegative; both must be finite.')
-    if min(args.batch_size, args.render_batch_size) < 1 or min(args.est_iters, args.track_iters, args.reloc_iters, args.lost_frames) < 1 or args.max_frames < 0 or not np.isfinite(args.mesh_scale) or args.mesh_scale <= 0 or not np.isfinite(args.depth_tolerance_m) or args.depth_tolerance_m <= 0:
-        parser.error('Batch size, iteration counts, lost-frames, depth tolerance and mesh scale must be positive; max-frames must be nonnegative.')
+    if min(args.batch_size, args.render_batch_size) < 1 or min(args.est_iters, args.track_iters, args.reloc_iters, args.lost_frames, args.mask_gate_interval) < 1 or args.max_frames < 0 or not np.isfinite(args.mesh_scale) or args.mesh_scale <= 0 or not np.isfinite(args.depth_tolerance_m) or args.depth_tolerance_m <= 0 or not (0.0 < args.mask_iou_threshold <= 1.0):
+        parser.error('Batch size, iteration counts, lost-frames, mask-gate-interval, depth tolerance and mesh scale must be positive; mask-iou-threshold in (0,1]; max-frames nonnegative.')
     if args.detector == 'yolo' and args.detector_model is None:
         parser.error('--detector yolo requires --detector-model <weights.pt>.')
     if args.source == 'stream' and args.mesh is None:

@@ -17,6 +17,7 @@ import torch
 
 from inference_device import DEVICE
 from live_pipeline import LivePipeline
+from mask_tracker import create_mask_tracker
 from object_detector import create_detector
 from relocalizer import TrackingStateMachine
 from tracking_monitor import TrackingMonitor, project_cad_mask
@@ -66,6 +67,13 @@ def run_vision_loop(args, frames, est, out, to_origin, bbox):
         descriptor_model=getattr(args, 'descriptor_model', None),
         device=DEVICE,
     )
+    mask_tracker_mode = getattr(args, 'mask_tracker', 'none')
+    mask_tracker = create_mask_tracker(
+        mask_tracker_mode,
+        model_path=getattr(args, 'sam2_model', None),
+        config_name=getattr(args, 'sam2_config', None),
+        device=DEVICE,
+    )
     box_to_object = np.linalg.inv(to_origin)
     monitor = TrackingMonitor(
         est.mesh_ori.triangles,
@@ -77,10 +85,13 @@ def run_vision_loop(args, frames, est, out, to_origin, bbox):
         est,
         monitor,
         detector,
+        mask_tracker=mask_tracker,
         est_iters=args.est_iters,
         track_iters=args.track_iters,
         reloc_iters=getattr(args, 'reloc_iters', 3),
         lost_consecutive_frames=getattr(args, 'lost_frames', 4),
+        mask_gate_interval=getattr(args, 'mask_gate_interval', 1),
+        mask_iou_threshold=getattr(args, 'mask_iou_threshold', 0.35),
     )
 
     manual_init = bool(getattr(args, 'manual_init', False))
@@ -265,9 +276,12 @@ def run_vision_loop(args, frames, est, out, to_origin, bbox):
                         step = latest.value
                         age = (now - latest.sample.captured_at) * 1000.0
                         if step.state == 'TRACKING':
-                            inlier = (step.health or {}).get('depth_inlier_fraction', 0.0) * 100.0
+                            h_info = step.health or {}
+                            inlier = h_info.get('depth_inlier_fraction', 0.0) * 100.0
+                            iou_txt = (f' | 2D-IoU {h_info["mask_tracker_iou"]:.2f}'
+                                       if h_info.get('mask_tracker_iou') is not None else '')
                             text = (f'TRACKING | {stats["pose_fps"]:.1f} FPS | age {age:.0f}ms | '
-                                    f'depth {inlier:.0f}% | R:reloc M:select Q:quit')
+                                    f'depth {inlier:.0f}%{iou_txt} | R:reloc M:select Q:quit')
                             color = (0, 220, 255) if step.degraded else (0, 255, 0)
                         elif step.state == 'CONFIRMING':
                             text = f'CONFIRMING lock ({step.reloc_method or "track"})...'

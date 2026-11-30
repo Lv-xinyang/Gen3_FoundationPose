@@ -1,14 +1,17 @@
-"""Fast tracking quality monitor using CAD silhouette visibility and depth consistency.
+"""Multi-cue tracking quality & anti-hijacking monitor (depth + boundary contrast + RGB appearance).
 
-Evaluates whether a predicted 6D pose still matches the live RGB-D observation
-using:
-1. 3D bounding-box visibility in the camera image;
-2. Sparse ray-casting against the CAD mesh compared to measured RGB-D depth.
-
-Runs on CPU (NumPy) in ~1-3 ms per frame with no CUDA dependency, making it
-usable both on DGX Spark and in offline unit tests.
+Evaluates whether a predicted 6D pose still matches the live RGB-D observation using
+three complementary physical cues (runs on CPU in ~1-3 ms per frame, zero CUDA cost):
+1. Sparse ray-casting against the CAD mesh compared to measured RGB-D depth
+   (separates foreground partial occlusion from missing target behind).
+2. Silhouette outer-ring depth contrast (exposes flat-surface hijacking when
+   FoundationPose slides onto a desk, wall, floor, or large box at matching depth).
+3. Inside-mask CIE Lab chromaticity & histogram verification on unoccluded depth-inlier
+   pixels (exposes drifting onto hands, desks, or colored distractors while tolerating
+   shadows and partial foreground occlusion).
 """
 from itertools import product
+import cv2
 import numpy as np
 
 from surface_depth import ray_depth
@@ -29,8 +32,7 @@ def _select_representative_triangles(triangles, max_triangles=1000):
 
 
 def project_cad_mask(pose, k, image_size, triangles, scale_factor=1):
-    """Rasterize a fast convex/triangle silhouette mask in image coordinates."""
-    import cv2
+    """Rasterize a fast convex silhouette mask in image coordinates."""
     w, h = int(image_size[0]), int(image_size[1])
     pose = np.asarray(pose, dtype=np.float64)
     k = np.asarray(k, dtype=np.float64)
@@ -54,7 +56,7 @@ def project_cad_mask(pose, k, image_size, triangles, scale_factor=1):
 
 
 class TrackingMonitor:
-    """Assess per-frame 6D pose quality against live depth and image bounds."""
+    """Assess per-frame 6D pose quality and detect tracker hijacking onto distractors."""
 
     def __init__(
         self,
@@ -69,6 +71,10 @@ class TrackingMonitor:
         min_cad_hits=10,
         grid_size=9,
         max_triangles=1000,
+        boundary_jump_m=0.022,
+        min_boundary_contrast=0.15,
+        min_appearance_inlier=0.25,
+        lab_threshold=3.2,
     ):
         self.triangles = _select_representative_triangles(mesh_triangles, max_triangles=max_triangles)
         self.bounds = np.asarray(bounds, dtype=np.float64)
@@ -83,9 +89,117 @@ class TrackingMonitor:
         self.min_depth_valid_fraction = float(min_depth_valid_fraction)
         self.min_cad_hits = int(min_cad_hits)
         self.grid_size = int(grid_size)
+        self.boundary_jump_m = float(boundary_jump_m)
+        self.min_boundary_contrast = float(min_boundary_contrast)
+        self.min_appearance_inlier = float(min_appearance_inlier)
+        self.lab_threshold = float(lab_threshold)
 
-    def assess(self, pose, depth, k):
-        """Evaluate whether `pose` (T_C_O) is consistent with `depth` and camera `k`."""
+        # Learned target RGB appearance signature (updated only from verified, unoccluded frames)
+        self._lab_median = None
+        self._lab_scale = None
+        self._ab_hist = None
+
+    @property
+    def has_appearance(self):
+        return self._lab_median is not None
+
+    def reset_appearance(self):
+        self._lab_median = None
+        self._lab_scale = None
+        self._ab_hist = None
+
+    def update_appearance(self, rgb, depth, mask, *, ema=0.20):
+        """Learn/adapt CIE Lab appearance model of the confirmed target object."""
+        if rgb is None or mask is None:
+            return
+        mask_u8 = (np.asarray(mask) > 0).astype(np.uint8)
+        if mask_u8.ndim != 2 or np.count_nonzero(mask_u8) < 40:
+            return
+        kernel = np.ones((3, 3), np.uint8)
+        interior = cv2.erode(mask_u8, kernel, iterations=1) > 0
+        if np.count_nonzero(interior) < 30:
+            interior = mask_u8 > 0
+        if depth is not None:
+            d = np.asarray(depth, dtype=np.float32)
+            valid_d = np.isfinite(d) & (d >= 0.05) & (d <= 5.0)
+            sample = interior & valid_d
+            if np.count_nonzero(sample) < 30:
+                sample = interior
+        else:
+            sample = interior
+
+        lab_u8 = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+        lab = lab_u8.astype(np.float32)
+        pixels = lab[sample]
+        median = np.median(pixels, axis=0)
+        mad = np.median(np.abs(pixels - median), axis=0) * 1.4826
+        # Generous lightness L floor tolerates shadows; tighter (a, b) rejects desks/hands/clutter
+        scale = np.maximum(
+            mad * np.array([3.0, 2.3, 2.3], dtype=np.float32),
+            np.array([42.0, 7.0, 7.0], dtype=np.float32),
+        )
+        hist = cv2.calcHist([lab_u8], [1, 2], sample.astype(np.uint8), [64, 64], [0, 256, 0, 256])
+        hist = cv2.GaussianBlur(hist, (3, 3), 0.6)
+        if hist.max() > 0:
+            hist = hist / hist.max()
+
+        if self._lab_median is None:
+            self._lab_median = median
+            self._lab_scale = scale
+            self._ab_hist = hist
+        else:
+            self._lab_median = (1.0 - ema) * self._lab_median + ema * median
+            self._lab_scale = (1.0 - ema) * self._lab_scale + ema * scale
+            self._ab_hist = (1.0 - ema) * self._ab_hist + ema * hist
+
+    def _check_boundary_and_appearance(self, pose, depth, k, rgb, z_inlier_med, visible_fraction):
+        """Verify silhouette outer-ring depth contrast & unoccluded interior RGB appearance."""
+        h, w = depth.shape[:2]
+        # Downsample 2x for fast (~0.4 ms) boundary & appearance checks
+        cad_half = project_cad_mask(pose, k, (w, h), self.triangles, scale_factor=2)[::2, ::2]
+        depth_half = depth[::2, ::2]
+        if np.count_nonzero(cad_half) < 25:
+            return None, None
+
+        boundary_contrast = None
+        if self.min_boundary_contrast > 0.0 and visible_fraction >= 0.50:
+            cad_u8 = cad_half.astype(np.uint8)
+            inner_dil = cv2.dilate(cad_u8, np.ones((5, 5), np.uint8), iterations=1) > 0
+            outer_dil = cv2.dilate(cad_u8, np.ones((9, 9), np.uint8), iterations=1) > 0
+            ring = outer_dil & (~inner_dil)
+            ring_d = depth_half[ring]
+            ring_valid = np.isfinite(ring_d) & (ring_d >= 0.05) & (ring_d <= 5.0)
+            if np.count_nonzero(ring_valid) >= 20:
+                # Real 3D object has depth step (> boundary_jump_m) between surface and surrounding ring;
+                # a box hijacked onto a flat desk/wall/floor has ~0 depth contrast around its rim.
+                boundary_contrast = float((np.abs(ring_d[ring_valid] - z_inlier_med) >= self.boundary_jump_m).mean())
+
+        appearance_inlier = None
+        if rgb is not None and self._lab_median is not None and self.min_appearance_inlier > 0.0:
+            rgb_half = rgb[::2, ::2]
+            interior = cv2.erode(cad_half.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+            if np.count_nonzero(interior) < 20:
+                interior = cad_half
+            # Restrict appearance check to unoccluded depth-inlier pixels so foreground hand
+            # occlusion does not falsely fail a still-valid partially occluded object!
+            d_valid = np.isfinite(depth_half) & (depth_half >= 0.05) & (depth_half <= 5.0)
+            unoccluded = interior & d_valid & (np.abs(depth_half - z_inlier_med) <= self.depth_tolerance_m * 1.5)
+            sample = unoccluded if np.count_nonzero(unoccluded) >= 20 else interior
+            if np.count_nonzero(sample) >= 15:
+                lab_u8 = cv2.cvtColor(rgb_half, cv2.COLOR_RGB2LAB)
+                lab = lab_u8.astype(np.float32)
+                px = lab[sample]
+                norm_diff = (px - self._lab_median[None, :]) / self._lab_scale[None, :]
+                dist = np.sqrt(np.sum(norm_diff * norm_diff, axis=1))
+                ab_prob = cv2.calcBackProject([lab_u8], [1, 2], self._ab_hist, [0, 256, 0, 256], 1.0)[sample]
+                l_gate = np.abs(px[:, 0] - self._lab_median[0]) <= max(float(self._lab_scale[0]) * 3.0, 95.0)
+                matched = (dist <= self.lab_threshold) | ((ab_prob >= 0.30) & l_gate)
+                appearance_inlier = float(matched.mean())
+
+        return boundary_contrast, appearance_inlier
+
+    def assess(self, pose, depth, k, rgb=None, *, check_hijack=True):
+        """Evaluate whether `pose` (T_C_O) is consistent with `depth`, `rgb`, and camera `k`."""
         pose = np.asarray(pose, dtype=np.float64)
         depth = np.asarray(depth, dtype=np.float64)
         k = np.asarray(k, dtype=np.float64)
@@ -103,6 +217,8 @@ class TrackingMonitor:
             occluded_fraction=0.0,
             behind_fraction=0.0,
             partially_occluded=False,
+            boundary_depth_contrast=None,
+            appearance_inlier_fraction=None,
             median_depth_error_m=None,
             roi_px=None,
         )
@@ -192,7 +308,8 @@ class TrackingMonitor:
 
         signed_err = measured[valid] - pred_hit[valid]
         errors = np.abs(signed_err)
-        inlier_fraction = float((errors <= self.depth_tolerance_m).mean())
+        inliers = errors <= self.depth_tolerance_m
+        inlier_fraction = float(inliers.mean())
         occluded_fraction = float((signed_err < -self.depth_tolerance_m).mean())
         behind_fraction = float((signed_err > self.depth_tolerance_m).mean())
         result['depth_inlier_fraction'] = inlier_fraction
@@ -205,6 +322,20 @@ class TrackingMonitor:
         if inlier_fraction < self.min_depth_inlier_fraction:
             result['reason'] = 'OCCLUDED' if occluded_fraction >= 0.50 else 'DEPTH_MISMATCH'
             return result
+
+        if check_hijack:
+            z_inlier_med = float(np.median(measured[valid][inliers]))
+            b_contrast, app_inlier = self._check_boundary_and_appearance(
+                pose, depth, k, rgb, z_inlier_med, visible_fraction
+            )
+            result['boundary_depth_contrast'] = b_contrast
+            result['appearance_inlier_fraction'] = app_inlier
+            if b_contrast is not None and b_contrast < self.min_boundary_contrast:
+                result['reason'] = 'FLAT_SURFACE_HIJACK'
+                return result
+            if app_inlier is not None and app_inlier < self.min_appearance_inlier:
+                result['reason'] = 'APPEARANCE_MISMATCH'
+                return result
 
         result['passed'] = True
         result['reason'] = 'PARTIALLY_OCCLUDED' if result['partially_occluded'] else 'OK'

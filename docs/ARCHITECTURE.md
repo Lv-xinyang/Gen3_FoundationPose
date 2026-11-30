@@ -9,8 +9,9 @@ Gen3 彩色/深度 RTSP (UDP 优先)
   -> upstream/run_vision.py + live_runner.py:
        - cad_templates.py: 启动时渲染 42 视角 CAD 模板 (CUDA nvdiffrast / CPU 回退)
        - object_detector.py: 可插拔候选检测 (cad / sam / yolo / auto)
-       - relocalizer.py (TrackingStateMachine): 统一冷启动与重定位 + 单帧翻转回滚
-       - tracking_monitor.py: CAD 表面深度一致性与前景遮挡检测
+       - relocalizer.py (TrackingStateMachine): 统一冷启动与重定位 + 3 层反劫持（外环深度断层 + RGB 外观 + CAD 模板审计 + 可选 SAM2 持续 2D-IoU 门控）
+       - mask_tracker.py: 可选 SAM2 流式 2D 记忆分割（遮挡自动冻结 + 低 IoU 秒破劫持 + 优先重定位）
+       - tracking_monitor.py: CAD 表面深度、轮廓外环断层、非遮挡区 RGB 外观与前景遮挡监测
   -> upstream/pose_output.py: 原子写入 latest_pose.json（位姿或 lost 状态）
   -> gen3/follow_controller.py (FollowController):
        - 曝光延迟补偿插值 + pose_filter.py (SE(3) One-Euro 滤波与多帧创新门控)

@@ -61,10 +61,13 @@ python3 run_linux.py follow --execute
 # 方式 1（默认）：零额外依赖 CAD 自动冷启动，支持任意位置/姿态入镜自动锁定（支持无显示器 headless）
 python3 run_linux.py pose --publish-pose
 
-# 方式 2（推荐复杂背景）：FastSAM + DINOv2 CNOS 零训练冷启动
-python3 run_linux.py pose --publish-pose --detector sam --detector-model FastSAM-s.pt --descriptor dinov2
+# 方式 2（推荐复杂背景 + 强防遮挡防漂移）：开启 SAM2 持续 2D-IoU 门控
+python3 run_linux.py pose --publish-pose --mask-tracker sam2 --sam2-model sam2.1_t.pt
 
-# 方式 3：自定义 YOLO-Seg 权重
+# 方式 3（全套 CNOS 冷启动 + SAM2 持续 2D-IoU 门控）
+python3 run_linux.py pose --publish-pose --detector sam --detector-model FastSAM-s.pt --descriptor dinov2 --mask-tracker sam2 --sam2-model sam2.1_t.pt
+
+# 方式 4：自定义 YOLO-Seg 权重
 python3 run_linux.py pose --publish-pose --detector yolo --detector-model /path/to/best.pt
 
 # 如需旧版人工点选首帧轮廓

@@ -67,7 +67,8 @@ HELP = """Kinova Gen3 + FoundationPose (Linux / DGX Spark)
   follow [--execute]               Terminal A: 7-DOF follower (alias: follow-demo)
   motion-test                      Supervised single-axis trial (read only unless --execute)
   pose [--publish-pose]            Terminal B: RGB-D server + zero-shot CAD auto-start vision
-                                   Optional: --detector sam [--detector-model FastSAM-s.pt] --descriptor dinov2
+                                   Optional: --mask-tracker sam2 [--sam2-model sam2.1_t.pt]
+                                             --detector sam [--detector-model FastSAM-s.pt] --descriptor dinov2
                                              --detector yolo --detector-model <weights.pt> | --manual-init
   demo [args]                      Run FoundationPose directly with the vision environment
   setup-control                    Create .venv-control and install Kortex/camera deps
